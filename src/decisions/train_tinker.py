@@ -1,0 +1,555 @@
+"""Tinker-based System One decision evaluator & calibrated LoRA trainer for Inkling-2-Mini.
+
+Uses 2D candidate-token target tensors on thinkingmachines/Inkling-2-Mini:peft:65536:free ($0.00/token):
+- Batched exact candidate-logprob evaluation via TrainingClient.forward() (zero top-K truncation!)
+- Custom differentiable loss via TrainingClient.forward_backward_custom():
+    Candidate-Normalized Cross-Entropy + Proper Brier Score + Vocab-Mass Anchor + Symmetry JS Loss
+- Per-decision-type post-hoc Temperature Calibration fitted strictly on held-out calibration.jsonl
+- Saves best LoRA checkpoints on Tinker (and optionally downloads archive locally).
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import random
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from dotenv import load_dotenv
+
+from decisions.datasets import read_jsonl
+from decisions.loss import symmetry_js_loss
+from decisions.metrics import (
+    DecisionPrediction,
+    TemperatureCalibrator,
+    evaluate_predictions,
+    evaluate_symmetry_pairs,
+    softmax_np,
+)
+from decisions.schema import (
+    OPTION_LETTERS,
+    SYSTEM_DECISION_INSTRUCTION,
+    DecisionExample,
+    format_decision_user_prompt,
+)
+
+DEFAULT_MODEL = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
+ASSISTANT_OPEN_TOKENS = (200001, 200004)  # <|message_model|><|content_text|>
+
+
+def build_inkling_prompt_tokens(renderer: Any, ex: DecisionExample, max_seq_len: int = 8192) -> list[int]:
+    from tinker_cookbook.renderers import Message
+
+    user_text = f"{SYSTEM_DECISION_INSTRUCTION}\n\n{format_decision_user_prompt(ex)}"
+    prompt = renderer.build_generation_prompt([Message(role="user", content=user_text)], effort=0.0)
+    ids = list(prompt.to_ints()) + list(ASSISTANT_OPEN_TOKENS)
+    if len(ids) > max_seq_len:
+        ids = ids[:24] + ids[-(max_seq_len - 24) :]
+    return ids
+
+
+def make_candidate_2d_datum(
+    renderer: Any,
+    option_token_map: dict[str, int],
+    ex: DecisionExample,
+    max_seq_len: int = 8192,
+) -> tuple[Any, list[float]]:
+    """Build a 2D (N, K) Tinker Datum querying exact full-vocab logprobs for all K option tokens at pos -1."""
+    from tinker import types
+
+    prompt_ids = build_inkling_prompt_tokens(renderer, ex, max_seq_len=max_seq_len)
+    opt_ids = [option_token_map[ltr] for ltr in ex.letters()]
+    k = len(opt_ids)
+    n = len(prompt_ids)
+
+    if ex.soft_targets is not None:
+        s = sum(ex.soft_targets)
+        y = [p / s for p in ex.soft_targets]
+    else:
+        y = [0.0] * k
+        y[int(ex.label_index or 0)] = 1.0
+
+    # Zero-pad positions 0..n-2; place all K option token IDs at position n-1
+    t_mat = torch.zeros((n, k), dtype=torch.int64)
+    t_mat[-1] = torch.tensor(opt_ids, dtype=torch.int64)
+    w_mat = torch.zeros((n, k), dtype=torch.float32)
+    w_mat[-1] = torch.tensor(y, dtype=torch.float32)
+
+    datum = types.Datum(
+        model_input=types.ModelInput.from_ints(prompt_ids),
+        loss_fn_inputs={
+            "target_tokens": types.TensorData.from_torch(t_mat),
+            "weights": types.TensorData.from_torch(w_mat),
+        },
+    )
+    return datum, y
+
+
+def compute_batch_custom_decision_loss(
+    logprobs_list: list[torch.Tensor],
+    batch_plan: list[dict[str, Any]],
+    brier_weight: float = 1.0,
+    sym_weight: float = 0.5,
+    anchor_weight: float = 0.05,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Pure PyTorch custom loss operating on Tinker's per-datum (N_i, K_i) logprobs tensors."""
+    rec_losses: list[torch.Tensor] = []
+    ce_vals, brier_vals, sym_vals, anchor_vals, mass_vals, acc_vals = [], [], [], [], [], []
+
+    def single_loss(lps_2d: torch.Tensor, y_list: list[float]) -> tuple[torch.Tensor, torch.Tensor]:
+        cand_lps = lps_2d[-1].float()  # (K,) exact full-vocab log-probabilities
+        y = torch.tensor(y_list, dtype=torch.float32, device=cand_lps.device)
+        cand_log_probs = F.log_softmax(cand_lps, dim=-1)
+        cand_probs = torch.exp(cand_log_probs)
+
+        ce = -(y * cand_log_probs).sum()
+        brier = ((cand_probs - y) ** 2).sum()
+        # Since cand_lps are full-vocab logprobs, logsumexp(cand_lps) = log(sum P_vocab(opt_k)) <= 0
+        anchor = (-torch.logsumexp(cand_lps, dim=-1)).clamp_min(0.0)
+        total = ce + brier_weight * brier + anchor_weight * anchor
+
+        ce_vals.append(float(ce.detach().item()))
+        brier_vals.append(float(brier.detach().item()))
+        anchor_vals.append(float(anchor.detach().item()))
+        mass_vals.append(float(torch.exp(-anchor.detach()).item()))
+        acc_vals.append(1.0 if int(torch.argmax(cand_probs).item()) == int(torch.argmax(y).item()) else 0.0)
+        return total, cand_lps
+
+    for item in batch_plan:
+        if item["kind"] == "pair":
+            la, cand_a = single_loss(logprobs_list[item["idx_a"]], item["y_a"])
+            lb, cand_b = single_loss(logprobs_list[item["idx_b"]], item["y_b"])
+            sym = symmetry_js_loss(cand_a, cand_b, item["perm"])
+            sym_vals.append(float(sym.detach().item()))
+            rec_losses.append(0.5 * (la + lb) + sym_weight * sym)
+        else:
+            la, _ = single_loss(logprobs_list[item["idx_a"]], item["y_a"])
+            rec_losses.append(la)
+
+    loss = torch.stack(rec_losses).mean()
+    metrics = {
+        "decision_loss": float(loss.detach().item()),
+        "ce": float(np.mean(ce_vals)) if ce_vals else 0.0,
+        "brier": float(np.mean(brier_vals)) if brier_vals else 0.0,
+        "sym_js": float(np.mean(sym_vals)) if sym_vals else 0.0,
+        "anchor": float(np.mean(anchor_vals)) if anchor_vals else 0.0,
+        "valid_mass": float(np.mean(mass_vals)) if mass_vals else 0.0,
+        "batch_acc": float(np.mean(acc_vals)) if acc_vals else 0.0,
+    }
+    return loss, metrics
+
+
+async def eval_examples_via_forward(
+    tc: Any,
+    renderer: Any,
+    option_token_map: dict[str, int],
+    examples: list[DecisionExample],
+    batch_size: int = 48,
+    max_seq_len: int = 8192,
+    desc: str = "eval",
+    pipeline_depth: int = 3,
+) -> tuple[list[DecisionPrediction], float]:
+    """Evaluate examples with exact full-vocab option logprobs via pipelined TrainingClient.forward()."""
+    batches: list[tuple[list[DecisionExample], list[Any]]] = []
+    for start in range(0, len(examples), batch_size):
+        chunk = examples[start : start + batch_size]
+        datums = [make_candidate_2d_datum(renderer, option_token_map, ex, max_seq_len)[0] for ex in chunk]
+        batches.append((chunk, datums))
+
+    preds: list[DecisionPrediction] = []
+    batch_ms_per_item: list[float] = []
+    done = 0
+
+    # Pipeline batches in windows of pipeline_depth so Tinker overlaps network & compute
+    for w_start in range(0, len(batches), pipeline_depth):
+        window = batches[w_start : w_start + pipeline_depth]
+        t0 = time.perf_counter()
+        futs = [tc.forward(datums, "cross_entropy") for _, datums in window]
+        results = [await f for f in futs]
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        n_win = sum(len(chunk) for chunk, _ in window)
+        batch_ms_per_item.append(dt_ms / max(n_win, 1))
+
+        for (chunk, _), fwd in zip(window, results):
+            for ex, out in zip(chunk, fwd.loss_fn_outputs):
+                arr = out["logprobs"].to_torch()
+                cand_lps = arr[-1].float().numpy()
+                probs = softmax_np(cand_lps, temperature=1.0)
+                preds.append(
+                    DecisionPrediction(
+                        id=ex.id,
+                        decision_type=ex.decision_type,
+                        source=ex.source,
+                        family=ex.family,
+                        logits=cand_lps.tolist(),
+                        probs=probs.tolist(),
+                        label_index=int(ex.label_index or 0),
+                        group_id=ex.group_id,
+                    )
+                )
+            done += len(chunk)
+        print(f"  [{desc}] {done}/{len(examples)} ({dt_ms/max(n_win,1):.0f} ms/item pipelined)", flush=True)
+
+    return preds, float(np.median(batch_ms_per_item)) if batch_ms_per_item else 0.0
+
+
+async def run_full_eval(
+    tc: Any,
+    renderer: Any,
+    option_token_map: dict[str, int],
+    jevbench: list[DecisionExample],
+    transfer: list[DecisionExample],
+    cal_items: list[DecisionExample],
+    sym_pairs: list[dict[str, Any]],
+    tag: str,
+    eval_batch_size: int = 32,
+    max_seq_len: int = 8192,
+) -> dict[str, Any]:
+    print(f"\n=== Tinker Full Eval: {tag} ===", flush=True)
+    cal_preds, cal_ms = await eval_examples_via_forward(
+        tc, renderer, option_token_map, cal_items, eval_batch_size, max_seq_len, f"{tag}/cal"
+    )
+    calibrator = TemperatureCalibrator().fit(cal_preds, objective="nll_brier")
+
+    jb_preds, jb_ms = await eval_examples_via_forward(
+        tc, renderer, option_token_map, jevbench, eval_batch_size, max_seq_len, f"{tag}/jevbench"
+    )
+    tr_preds, tr_ms = await eval_examples_via_forward(
+        tc, renderer, option_token_map, transfer, eval_batch_size, max_seq_len, f"{tag}/transfer"
+    )
+
+    sym_a = [DecisionExample.from_dict(p["a"]) for p in sym_pairs]
+    sym_b = [DecisionExample.from_dict(p["b"]) for p in sym_pairs]
+    sym_perms = [p["perm"] for p in sym_pairs]
+    sa_preds, _ = await eval_examples_via_forward(
+        tc, renderer, option_token_map, sym_a, eval_batch_size, max_seq_len, f"{tag}/sym_a"
+    )
+    sb_preds, _ = await eval_examples_via_forward(
+        tc, renderer, option_token_map, sym_b, eval_batch_size, max_seq_len, f"{tag}/sym_b"
+    )
+
+    def summarize(p_jb, p_tr, p_sa, p_sb):
+        jb_all = evaluate_predictions(p_jb)
+        jb_by_tier = {
+            t: evaluate_predictions([p for p in p_jb if p.source == t])
+            for t in ("jevbench_original", "jevbench_easy", "jevbench_hard")
+        }
+        tr_all = evaluate_predictions(p_tr)
+        tr_by_source = {}
+        for src in sorted({p.source for p in p_tr}):
+            sub = [p for p in p_tr if p.source == src]
+            ev_s = evaluate_predictions(sub)
+            tr_by_source[src] = {"n": ev_s["n"], "acc": ev_s["accuracy"], "brier": ev_s["brier"]}
+        sym_res = evaluate_symmetry_pairs(p_sa, p_sb, sym_perms)
+        comp = (
+            0.40 * jb_all["aa_decision_score"]
+            + 0.35 * tr_all["aa_decision_score"]
+            + 0.25 * sym_res["symmetry_score"]
+        )
+        return {
+            "composite": round(comp, 3),
+            "jevbench_231": jb_all,
+            "jevbench_by_tier": jb_by_tier,
+            "transfer_v9": tr_all,
+            "transfer_by_source": tr_by_source,
+            "symmetry": sym_res,
+        }
+
+    result = {
+        "tag": tag,
+        "temperatures": calibrator.temperatures,
+        "batched_ms_per_item": {
+            "jevbench": round(jb_ms, 1),
+            "transfer": round(tr_ms, 1),
+            "calibration": round(cal_ms, 1),
+        },
+        "raw": summarize(jb_preds, tr_preds, sa_preds, sb_preds),
+        "calibrated": summarize(
+            calibrator.apply(jb_preds),
+            calibrator.apply(tr_preds),
+            calibrator.apply(sa_preds),
+            calibrator.apply(sb_preds),
+        ),
+    }
+    return result
+
+
+def format_scorecard_row(row: dict[str, Any]) -> str:
+    c = row["calibrated"]
+    r = row["raw"]
+    jb = c["jevbench_231"]
+    jbh = c["jevbench_by_tier"]["jevbench_hard"]
+    tr = c["transfer_v9"]
+    sy = c["symmetry"]
+    return (
+        f"{row['tag']:12s} | Comp {c['composite']:6.2f} (raw {r['composite']:6.2f}) | "
+        f"JB231 {jb['accuracy']*100:5.2f}% (Hard {jbh['accuracy']*100:5.2f}%, Brier {jb['brier']:.4f}, AA {jb['aa_decision_score']:.2f}) | "
+        f"TrV9 {tr['accuracy']*100:5.2f}% (Brier {tr['brier']:.4f}, AA {tr['aa_decision_score']:.2f}) | "
+        f"Sym {sy['symmetry_score']:5.2f} (flip {sy['flip_rate']*100:4.1f}%) | T={row['temperatures']}"
+    )
+
+
+async def run_main(args: argparse.Namespace) -> None:
+    load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+    import tinker
+    from tinker import types
+    from tinker_cookbook import hyperparam_utils, model_info
+    from tinker_cookbook.renderers import get_renderer
+    from tinker_cookbook.tokenizer_utils import get_tokenizer
+
+    if ":free" not in args.model_name and not args.allow_paid:
+        raise SystemExit(
+            f"Refusing to run paid model {args.model_name!r} without --allow-paid. "
+            f"Use {DEFAULT_MODEL!r} for $0.00/token free tier."
+        )
+
+    tokenizer = get_tokenizer(args.model_name)
+    renderer = get_renderer(model_info.get_recommended_renderer_name(args.model_name), tokenizer)
+    option_token_map = {ch: int(tokenizer.encode(ch, add_special_tokens=False)[0]) for ch in OPTION_LETTERS}
+
+    jevbench = read_jsonl(args.data_dir / "eval_jevbench_231.jsonl")
+    transfer = read_jsonl(args.data_dir / "eval_transfer_v9.jsonl")
+    cal_items = read_jsonl(args.data_dir / "calibration.jsonl")
+    sym_pairs = [
+        json.loads(l)
+        for l in (args.data_dir / "eval_symmetry.jsonl").read_text(encoding="utf-8").splitlines()
+        if l.strip()
+    ]
+    train_records = [
+        json.loads(l)
+        for l in (args.data_dir / "train_paired.jsonl").read_text(encoding="utf-8").splitlines()
+        if l.strip()
+    ]
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    sc = tinker.ServiceClient()
+    if args.resume_from:
+        if args.resume_optimizer:
+            print(f"Resuming Tinker TrainingClient (with optimizer) from {args.resume_from}...", flush=True)
+            tc = await sc.create_training_client_from_state_with_optimizer(args.resume_from)
+        else:
+            print(f"Resuming Tinker TrainingClient from {args.resume_from}...", flush=True)
+            tc = await sc.create_training_client_from_state(args.resume_from)
+    else:
+        print(f"Creating Tinker LoRA training client on {args.model_name} (rank={args.lora_r})...", flush=True)
+        tc = await sc.create_lora_training_client(base_model=args.model_name, rank=args.lora_r)
+
+    history: list[dict[str, Any]] = []
+    best_composite = -1.0
+    best_checkpoint_info: dict[str, Any] = {}
+    if args.start_step > 0:
+        sc_path = args.out_dir / "scorecard.json"
+        if sc_path.exists():
+            history = json.loads(sc_path.read_text(encoding="utf-8"))
+        bc_path = args.out_dir / "best_checkpoint.json"
+        if bc_path.exists():
+            best_checkpoint_info = json.loads(bc_path.read_text(encoding="utf-8"))
+            best_composite = float(best_checkpoint_info.get("composite", -1.0))
+
+    if not args.skip_zero_shot:
+        zs = await run_full_eval(
+            tc, renderer, option_token_map, jevbench, transfer, cal_items, sym_pairs,
+            tag="zero_shot", eval_batch_size=args.eval_batch_size, max_seq_len=args.max_seq_len,
+        )
+        history.append(zs)
+        best_composite = zs["calibrated"]["composite"]
+        (args.out_dir / "scorecard.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+        print("SUMMARY:", format_scorecard_row(zs), flush=True)
+
+    if args.eval_only:
+        return
+
+    base_lr = args.lr if args.lr is not None else float(hyperparam_utils.get_lr("thinkingmachines/Inkling-2-Mini")) * 0.45
+    print(
+        f"\nStarting Tinker training: max_steps={args.max_steps}, batch_size={args.batch_size}, "
+        f"lr={base_lr:.2e}, brier_w={args.brier_weight}, sym_w={args.sym_weight}, anchor_w={args.anchor_weight}",
+        flush=True,
+    )
+
+    rng = random.Random(args.seed)
+    order = list(range(len(train_records)))
+    rng.shuffle(order)
+    cursor = 0
+    for _ in range(args.start_step):
+        for _ in range(args.batch_size):
+            if cursor >= len(order):
+                rng.shuffle(order)
+                cursor = 0
+            cursor += 1
+    t_start = time.time()
+
+    for step in range(args.start_step + 1, args.max_steps + 1):
+        st0 = time.time()
+        datums: list[Any] = []
+        batch_plan: list[dict[str, Any]] = []
+
+        for _ in range(args.batch_size):
+            if cursor >= len(order):
+                rng.shuffle(order)
+                cursor = 0
+            rec = train_records[order[cursor]]
+            cursor += 1
+            ex_a = DecisionExample.from_dict(rec["a"])
+            d_a, y_a = make_candidate_2d_datum(renderer, option_token_map, ex_a, args.max_seq_len)
+            idx_a = len(datums)
+            datums.append(d_a)
+            if rec["kind"] == "pair":
+                ex_b = DecisionExample.from_dict(rec["b"])
+                d_b, y_b = make_candidate_2d_datum(renderer, option_token_map, ex_b, args.max_seq_len)
+                idx_b = len(datums)
+                datums.append(d_b)
+                batch_plan.append(
+                    {"kind": "pair", "idx_a": idx_a, "y_a": y_a, "idx_b": idx_b, "y_b": y_b, "perm": rec["perm"]}
+                )
+            else:
+                batch_plan.append({"kind": "single", "idx_a": idx_a, "y_a": y_a})
+
+        if step <= args.warmup_steps:
+            lr_now = base_lr * (step / max(args.warmup_steps, 1))
+        else:
+            prog = (step - args.warmup_steps) / max(args.max_steps - args.warmup_steps, 1)
+            lr_now = base_lr * max(0.05, 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0))))
+
+        def loss_fn(_data: Any, logprobs_list: list[torch.Tensor]) -> tuple[torch.Tensor, dict[str, float]]:
+            return compute_batch_custom_decision_loss(
+                logprobs_list,
+                batch_plan,
+                brier_weight=args.brier_weight,
+                sym_weight=args.sym_weight,
+                anchor_weight=args.anchor_weight,
+            )
+
+        fb_res = await tc.forward_backward_custom(datums, loss_fn)
+        await tc.optim_step(types.AdamParams(learning_rate=lr_now, weight_decay=args.weight_decay))
+
+        m = fb_res.metrics
+        if step % 5 == 0 or step == 1:
+            elapsed_m = (time.time() - t_start) / 60.0
+            print(
+                f"step {step:4d}/{args.max_steps} | lr={lr_now:.2e} | "
+                f"loss={m.get('decision_loss', 0):.4f} ce={m.get('ce', 0):.4f} "
+                f"brier={m.get('brier', 0):.4f} sym={m.get('sym_js', 0):.4f} "
+                f"mass={m.get('valid_mass', 0):.3f} acc={m.get('batch_acc', 0)*100:5.1f}% | "
+                f"{time.time()-st0:.1f}s/step ({elapsed_m:.1f}m)",
+                flush=True,
+            )
+
+        if step % args.eval_every == 0 or step == args.max_steps:
+            ev = await run_full_eval(
+                tc, renderer, option_token_map, jevbench, transfer, cal_items, sym_pairs,
+                tag=f"step_{step}", eval_batch_size=args.eval_batch_size, max_seq_len=args.max_seq_len,
+            )
+            history.append(ev)
+            (args.out_dir / "scorecard.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+            summary_line = format_scorecard_row(ev)
+            print("SUMMARY:", summary_line, flush=True)
+            if args.progress_file:
+                with args.progress_file.open("a", encoding="utf-8") as pfh:
+                    pfh.write(f"[{args.run_name}] {summary_line}\n")
+
+            comp = ev["calibrated"]["composite"]
+            if comp > best_composite:
+                best_composite = comp
+                ckpt_name = f"inkling2_decision_{args.run_name}_step_{step}"
+                sampler_res = await tc.save_weights_for_sampler(name=ckpt_name)
+                sampler_path = getattr(sampler_res, "path", str(sampler_res))
+
+                external_path: str | None = None
+                try:
+                    ext_res = await tc.save_weights_external(name=ckpt_name)
+                    external_path = getattr(ext_res, "path", str(ext_res))
+                except Exception as exc:
+                    print(f"  [warn] save_weights_external failed: {exc}", flush=True)
+
+                state_path: str | None = None
+                if not args.no_save_state:
+                    try:
+                        state_res = await tc.save_state(name=ckpt_name, overwrite=True)
+                        state_path = getattr(state_res, "path", str(state_res))
+                    except Exception as exc:
+                        print(f"  [warn] save_state failed: {exc}", flush=True)
+
+                best_checkpoint_info = {
+                    "step": step,
+                    "composite": comp,
+                    "tinker_checkpoint": sampler_path,
+                    "tinker_external_weights": external_path,
+                    "tinker_state_checkpoint": state_path,
+                    "temperatures": ev["temperatures"],
+                    "model_name": args.model_name,
+                    "effort": 0.0,
+                    "jevbench_231_acc": ev["calibrated"]["jevbench_231"]["accuracy"],
+                    "jevbench_hard_acc": ev["calibrated"]["jevbench_by_tier"]["jevbench_hard"]["accuracy"],
+                    "transfer_v9_acc": ev["calibrated"]["transfer_v9"]["accuracy"],
+                    "symmetry_score": ev["calibrated"]["symmetry"]["symmetry_score"],
+                }
+                (args.out_dir / "best_checkpoint.json").write_text(
+                    json.dumps(best_checkpoint_info, indent=2), encoding="utf-8"
+                )
+                print(
+                    f"  >>> SAVED NEW BEST (comp={comp:.3f}):\n"
+                    f"      sampler : {sampler_path}\n"
+                    f"      external: {external_path}\n"
+                    f"      state   : {state_path}",
+                    flush=True,
+                )
+                if args.progress_file:
+                    with args.progress_file.open("a", encoding="utf-8") as pfh:
+                        pfh.write(
+                            f"    >>> NEW BEST ({args.run_name}, comp={comp:.3f}): "
+                            f"sampler={sampler_path} | external={external_path} | state={state_path}\n"
+                        )
+            elif args.save_state_every_eval and not args.no_save_state:
+                ckpt_name = f"inkling2_decision_{args.run_name}_step_{step}"
+                try:
+                    state_res = await tc.save_state(name=ckpt_name, overwrite=True)
+                    state_path = getattr(state_res, "path", str(state_res))
+                    print(f"  >>> SAVED RESUME STATE: {state_path}", flush=True)
+                except Exception as exc:
+                    print(f"  [warn] save_state failed: {exc}", flush=True)
+
+    print("\n=== FINAL SCORECARD TABLE ===", flush=True)
+    for row in history:
+        print(" ", format_scorecard_row(row), flush=True)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data-dir", type=Path, default=Path("data"))
+    ap.add_argument("--out-dir", type=Path, default=Path("runs/tinker_v1"))
+    ap.add_argument("--run-name", type=str, default="v1")
+    ap.add_argument("--model-name", type=str, default=DEFAULT_MODEL)
+    ap.add_argument("--allow-paid", action="store_true")
+    ap.add_argument("--lora-r", type=int, default=16)
+    ap.add_argument("--max-seq-len", type=int, default=4096)
+    ap.add_argument("--max-steps", type=int, default=200)
+    ap.add_argument("--batch-size", type=int, default=24)
+    ap.add_argument("--eval-batch-size", type=int, default=32)
+    ap.add_argument("--lr", type=float, default=None)
+    ap.add_argument("--warmup-steps", type=int, default=15)
+    ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--brier-weight", type=float, default=1.0)
+    ap.add_argument("--sym-weight", type=float, default=0.5)
+    ap.add_argument("--anchor-weight", type=float, default=0.05)
+    ap.add_argument("--eval-every", type=int, default=50)
+    ap.add_argument("--skip-zero-shot", action="store_true")
+    ap.add_argument("--eval-only", action="store_true")
+    ap.add_argument("--resume-from", type=str, default=None, help="Tinker weights/ state checkpoint to resume from")
+    ap.add_argument("--resume-optimizer", action="store_true", help="Also restore Adam optimizer state on resume")
+    ap.add_argument("--start-step", type=int, default=0, help="Completed step count when resuming mid-schedule")
+    ap.add_argument("--save-state-every-eval", action="store_true", help="Save resumable Tinker state at every eval")
+    ap.add_argument("--no-save-state", action="store_true", help="Skip saving resumable weights/ state checkpoints")
+    ap.add_argument("--progress-file", type=Path, default=None)
+    ap.add_argument("--seed", type=int, default=2026)
+    args = ap.parse_args()
+    asyncio.run(run_main(args))
+
+
+if __name__ == "__main__":
+    main()
