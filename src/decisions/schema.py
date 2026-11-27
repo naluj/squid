@@ -8,8 +8,9 @@ from typing import Any, Literal
 
 DecisionType = Literal["choice", "noul", "score"]
 
-# Single-token ASCII symbols in Inkling-2-Mini's tiktoken vocabulary (verified in Phase 1).
+# Single-token ASCII symbols in Inkling-2-Mini's tiktoken vocabulary (verified 62/62).
 OPTION_LETTERS = tuple("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+EXTENDED_OPTION_LABELS = tuple("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
 ABSTENTION_PHRASINGS = (
     "I don't know",
     "Insufficient information to determine",
@@ -55,9 +56,11 @@ class DecisionExample:
             if len(self.option_letters) != len(self.options):
                 raise ValueError("option_letters length must match options length")
             return list(self.option_letters)
-        if len(self.options) > len(OPTION_LETTERS):
-            raise ValueError(f"Too many options ({len(self.options)} > {len(OPTION_LETTERS)})")
-        return list(OPTION_LETTERS[: len(self.options)])
+        if len(self.options) <= len(OPTION_LETTERS):
+            return list(OPTION_LETTERS[: len(self.options)])
+        if len(self.options) <= len(EXTENDED_OPTION_LABELS):
+            return list(EXTENDED_OPTION_LABELS[: len(self.options)])
+        raise ValueError(f"Too many options ({len(self.options)} > {len(EXTENDED_OPTION_LABELS)})")
 
     def target_letter(self) -> str:
         if self.label_index is None:
@@ -110,7 +113,8 @@ def format_decision_user_prompt(ex: DecisionExample) -> str:
     opt_lines = [f"{ltr}: {opt}" for ltr, opt in zip(letters, ex.options)]
     parts.append("Options:\n" + "\n".join(opt_lines))
     letter_list = ", ".join(letters)
-    parts.append(f"{type_tag} Output ONLY one letter from [{letter_list}].")
+    noun = "letter" if len(letters) <= len(OPTION_LETTERS) else "label"
+    parts.append(f"{type_tag} Output ONLY one {noun} from [{letter_list}].")
     return "\n\n".join(parts)
 
 

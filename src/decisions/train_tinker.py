@@ -43,14 +43,17 @@ DEFAULT_MODEL = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
 ASSISTANT_OPEN_TOKENS = (200001, 200004)  # <|message_model|><|content_text|>
 
 
-def build_inkling_prompt_tokens(renderer: Any, ex: DecisionExample, max_seq_len: int = 8192) -> list[int]:
+def build_inkling_prompt_tokens(renderer: Any, ex: DecisionExample, max_seq_len: int = 32768) -> list[int]:
     from tinker_cookbook.renderers import Message
 
     user_text = f"{SYSTEM_DECISION_INSTRUCTION}\n\n{format_decision_user_prompt(ex)}"
     prompt = renderer.build_generation_prompt([Message(role="user", content=user_text)], effort=0.0)
     ids = list(prompt.to_ints()) + list(ASSISTANT_OPEN_TOKENS)
     if len(ids) > max_seq_len:
-        ids = ids[:24] + ids[-(max_seq_len - 24) :]
+        # Middle-out truncation: preserve both the leading system/guide context and the trailing question/options.
+        head_keep = max_seq_len // 2
+        tail_keep = max_seq_len - head_keep
+        ids = ids[:head_keep] + ids[-tail_keep:]
     return ids
 
 

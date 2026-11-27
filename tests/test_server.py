@@ -49,3 +49,30 @@ def test_systemone_choice_noul_score_endpoints() -> None:
     assert body["decisions"]["severity"]["answer"] == 2
     assert body["decisions"]["severity"]["expected_score"] is not None
     assert abs(sum(body["decisions"]["queue"]["probabilities"].values()) - 1.0) < 1e-4
+
+
+def test_jev_wire_format_and_input_rendering() -> None:
+    """Jev/TypeSafe clients (e.g. JevBench's `typesafe` adapter) read `answers`; inputs must match eval rendering."""
+    seen = {}
+
+    def scorer(ex):
+        seen[ex.id] = ex
+        return [-1.0, 1.0] if ex.decision_type == "noul" else [0.5, 2.0, -1.0]
+
+    client = TestClient(create_app(scorer=scorer, model_id="codename-x"))
+    body = client.post(
+        "/v1/systemone",
+        json={
+            "state": {"claim": "water leak", "days": 30},
+            "model": "ignored-by-server",
+            "questions": {
+                "q1": {"type": "noul", "instructions": "Covered?", "criteria": {"true": "covered", "false": "not covered"}},
+                "q2": {"type": "choice", "instructions": "Route", "criteria": {"a": "A", "b": "B", "c": "C"}},
+            },
+        },
+    ).json()
+    assert body["model"] == "codename-x"
+    assert body["answers"]["q1"]["type"] == "noul" and body["answers"]["q1"]["noul"] > 0.5
+    assert body["answers"]["q2"] == {"type": "choice", "choice": "b", "probabilities": body["decisions"]["q2"]["probabilities"]}
+    assert seen["q1"].state == "claim: water leak\ndays: 30"
+    assert seen["q1"].criteria == {"no": "not covered", "yes": "covered"}

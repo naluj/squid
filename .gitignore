@@ -1,3 +1,4 @@
+.DS_Store
 .env
 .env.*
 .venv/
@@ -16,6 +17,21 @@ runs/*
 runs/tinker_v5/*
 !runs/tinker_v5/best_checkpoint.json
 !runs/tinker_v5/scorecard.json
+!runs/tinker_v5_tail/
+runs/tinker_v5_tail/*
+!runs/tinker_v5_tail/MODEL_CARD.md
+!runs/tinker_v5_tail/best_checkpoint.json
+!runs/tinker_v5_tail/scorecard.json
+!runs/tinker_v5_tail/aa_proxy/
+runs/tinker_v5_tail/aa_proxy/*
+!runs/tinker_v5_tail/aa_proxy/summary.json
+!runs/colab_v6/
+runs/colab_v6/*
+!runs/colab_v6/run_status.json
+!runs/colab_v6/results/
+!runs/colab_v6/results/*.json
 checkpoints/
 *.safetensors
+*.tar
 *.tar.gz
+*.tgz

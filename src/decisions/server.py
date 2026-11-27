@@ -9,8 +9,9 @@ import numpy as np
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from decisions.datasets import stringify_state
 from decisions.metrics import TemperatureCalibrator, softmax_np
-from decisions.schema import DecisionExample
+from decisions.schema import EXTENDED_OPTION_LABELS, DecisionExample
 
 
 class QuestionSpec(BaseModel):
@@ -37,17 +38,35 @@ class SystemOneResponse(BaseModel):
     model: str
     latency_ms: float
     decisions: dict[str, DecisionOutput]
+    # Jev / TypeSafe wire format (what JevBench's `typesafe` adapter and other Jev clients read):
+    #   noul -> {"type", "noul": p_yes}; choice -> {"type", "choice", "probabilities"};
+    #   score -> {"type", "score", "probabilities"}
+    answers: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    usage: dict[str, int] = Field(default_factory=dict)
 
 
 LogitScorer = Callable[[DecisionExample], list[float]]
 
 
+def _noul_criteria(raw: Any) -> dict[str, str] | None:
+    """Map Jev-style {"true": ..., "false": ...} rubrics onto the yes/no labels used in training."""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, str] = {}
+    for lbl, aliases in (("no", ("no", "false")), ("yes", ("yes", "true"))):
+        desc = next((raw[a] for a in aliases if raw.get(a)), None)
+        if desc:
+            out[lbl] = str(desc)
+    return out or None
+
+
 def spec_to_example(qid: str, state: Any, spec: QuestionSpec) -> tuple[DecisionExample, list[str]]:
-    state_str = state if isinstance(state, str) else str(state)
+    # Render the state exactly as the eval/training pipeline does (dict -> "key: value" lines).
+    state_str = stringify_state(state)
     if spec.type == "noul":
         raw_labels = ["no", "yes"]
         options = ["no", "yes"]
-        criteria = {k: str(v) for k, v in spec.criteria.items() if v} if isinstance(spec.criteria, dict) else None
+        criteria = _noul_criteria(spec.criteria)
     elif spec.type == "score":
         if isinstance(spec.criteria, list):
             raw_labels = [str(i) for i in range(len(spec.criteria))]
@@ -85,17 +104,42 @@ def spec_to_example(qid: str, state: Any, spec: QuestionSpec) -> tuple[DecisionE
     return ex, raw_labels
 
 
+def _make_reversed_example(ex: DecisionExample) -> DecisionExample:
+    """Create a deterministic reversed-option symmetry twin for 2-pass inference averaging."""
+    return DecisionExample(
+        id=f"{ex.id}__rev",
+        source=ex.source,
+        split=ex.split,
+        decision_type=ex.decision_type,
+        state=ex.state,
+        question=ex.question,
+        options=list(reversed(ex.options)),
+        criteria=ex.criteria,
+        family=ex.family,
+        group_id=ex.group_id or ex.id,
+        metadata=dict(ex.metadata),
+    )
+
+
 def create_app(
     scorer: LogitScorer,
     calibrator: TemperatureCalibrator | None = None,
     model_id: str = "inkling-2-mini-decision-v1",
+    symmetry_passes: int = 1,
 ) -> FastAPI:
     app = FastAPI(title="Decisions System One API", version="0.1.0")
     cal = calibrator or TemperatureCalibrator()
+    sym_passes = 2 if symmetry_passes >= 2 else 1
 
     @app.get("/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "model": model_id, "temperatures": cal.temperatures}
+        return {
+            "status": "ok",
+            "model": model_id,
+            "temperatures": cal.temperatures,
+            "symmetry_passes": sym_passes,
+            "max_options": len(EXTENDED_OPTION_LABELS),
+        }
 
     @app.post("/v1/systemone", response_model=SystemOneResponse)
     def systemone(req: SystemOneRequest) -> SystemOneResponse:
@@ -110,16 +154,44 @@ def create_app(
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             prepared.append((qid, spec, ex, raw_labels))
 
-        if len(prepared) == 1:
-            logits_list = [scorer(prepared[0][2])]
+        # Score each example (optionally with a reversed-option pass); >62 options falls back cleanly to uniform.
+        tasks: list[tuple[int, bool, DecisionExample]] = []
+        for idx, (_qid, _spec, ex, raw_labels) in enumerate(prepared):
+            if len(raw_labels) > len(EXTENDED_OPTION_LABELS):
+                continue
+            tasks.append((idx, False, ex))
+            if sym_passes == 2 and len(raw_labels) >= 2:
+                tasks.append((idx, True, _make_reversed_example(ex)))
+
+        if len(tasks) <= 1:
+            scored = [(idx, is_rev, scorer(ex)) for idx, is_rev, ex in tasks]
         else:
-            with ThreadPoolExecutor(max_workers=min(len(prepared), 8)) as pool:
-                logits_list = list(pool.map(lambda item: scorer(item[2]), prepared))
+            with ThreadPoolExecutor(max_workers=min(len(tasks), 16)) as pool:
+                logits_out = list(pool.map(lambda t: scorer(t[2]), tasks))
+            scored = [(idx, is_rev, lgs) for (idx, is_rev, _ex), lgs in zip(tasks, logits_out)]
+
+        orig_logits: dict[int, list[float]] = {}
+        rev_logits: dict[int, list[float]] = {}
+        for idx, is_rev, lgs in scored:
+            if is_rev:
+                rev_logits[idx] = lgs
+            else:
+                orig_logits[idx] = lgs
 
         decisions: dict[str, DecisionOutput] = {}
-        for (qid, spec, _ex, raw_labels), raw_logits in zip(prepared, logits_list):
+        answers: dict[str, dict[str, Any]] = {}
+        for idx, (qid, spec, _ex, raw_labels) in enumerate(prepared):
             temp = cal.get_temperature(spec.type)
-            probs = softmax_np(np.asarray(raw_logits, dtype=np.float64), temperature=temp).tolist()
+            if idx not in orig_logits:
+                n = max(len(raw_labels), 1)
+                probs = [1.0 / n] * len(raw_labels)
+            else:
+                p_orig = softmax_np(np.asarray(orig_logits[idx], dtype=np.float64), temperature=temp)
+                if idx in rev_logits:
+                    p_rev = softmax_np(np.asarray(rev_logits[idx], dtype=np.float64), temperature=temp)
+                    probs = (0.5 * (p_orig + p_rev[::-1])).tolist()
+                else:
+                    probs = p_orig.tolist()
             prob_map = {lbl: round(float(p), 6) for lbl, p in zip(raw_labels, probs)}
             top_idx = int(np.argmax(probs))
 
@@ -143,9 +215,20 @@ def create_app(
                 probabilities=prob_map,
                 expected_score=exp_score,
             )
+            if spec.type == "noul":
+                answers[qid] = {"type": "noul", "noul": prob_map["yes"]}
+            else:
+                answers[qid] = {"type": spec.type, spec.type: answer, "probabilities": prob_map}
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        return SystemOneResponse(model=model_id, latency_ms=latency_ms, decisions=decisions)
+        n_in = sum(int(getattr(ex, "metadata", {}).get("prompt_tokens", 0)) for _q, _s, ex, _l in prepared)
+        return SystemOneResponse(
+            model=model_id,
+            latency_ms=latency_ms,
+            decisions=decisions,
+            answers=answers,
+            usage={"input_tokens": n_in, "output_tokens": 0} if n_in else {},
+        )
 
     return app
 
@@ -195,10 +278,11 @@ def load_tinker_app(
     checkpoint_json_path: str | None = None,
     tinker_model_path: str | None = None,
     base_model: str = "thinkingmachines/Inkling-2-Mini:peft:65536:free",
-    max_seq_len: int = 8192,
+    max_seq_len: int = 32768,
+    model_alias: str | None = None,
+    symmetry_passes: int = 1,
 ) -> FastAPI:
     """Create a FastAPI System One server backed by a Tinker Inkling-2-Mini checkpoint."""
-    import asyncio
     import json
     from pathlib import Path
     from dotenv import load_dotenv
@@ -207,7 +291,6 @@ def load_tinker_app(
     from tinker_cookbook import model_info
     from tinker_cookbook.renderers import get_renderer
     from tinker_cookbook.tokenizer_utils import get_tokenizer
-    from decisions.schema import OPTION_LETTERS
     from decisions.train_tinker import build_inkling_prompt_tokens
 
     load_dotenv(Path(__file__).resolve().parents[2] / ".env")
@@ -221,7 +304,7 @@ def load_tinker_app(
     calibrator = TemperatureCalibrator(temps)
     tokenizer = get_tokenizer(base_model)
     renderer = get_renderer(model_info.get_recommended_renderer_name(base_model), tokenizer)
-    opt_map = {ch: int(tokenizer.encode(ch, add_special_tokens=False)[0]) for ch in OPTION_LETTERS}
+    opt_map = {ch: int(tokenizer.encode(ch, add_special_tokens=False)[0]) for ch in EXTENDED_OPTION_LABELS}
 
     sc = tinker.ServiceClient()
     if tinker_model_path:
@@ -233,6 +316,7 @@ def load_tinker_app(
 
     def scorer(ex: DecisionExample) -> list[float]:
         prompt_ids = build_inkling_prompt_tokens(renderer, ex, max_seq_len=max_seq_len)
+        ex.metadata["prompt_tokens"] = len(prompt_ids)
         opt_ids = [opt_map[ltr] for ltr in ex.letters()]
         probe = types.ModelInput.from_ints(prompt_ids + [opt_ids[0]])
         resp = sampler.sample(
@@ -246,6 +330,11 @@ def load_tinker_app(
         floor_lp = min(topk.values()) - 2.0 if topk else -20.0
         return [float(topk.get(tid, floor_lp)) for tid in opt_ids]
 
-    return create_app(scorer=scorer, calibrator=calibrator, model_id=model_id)
+    return create_app(
+        scorer=scorer,
+        calibrator=calibrator,
+        model_id=model_alias or model_id,
+        symmetry_passes=symmetry_passes,
+    )
 
 

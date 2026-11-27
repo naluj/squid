@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 from scipy.optimize import minimize_scalar
@@ -185,6 +185,9 @@ class TemperatureCalibrator:
                         total += compute_half_brier(probs, item.label_index)
                     elif objective == "nll":
                         total += compute_nll(probs, item.label_index)
+                    elif objective == "aa_score":
+                        # Minimize negative AA top-option Decision Score (equivalent to minimizing (p_top - c)^2).
+                        total -= aa_top_option_score(probs, item.label_index)
                     else:
                         total += 0.5 * compute_nll(probs, item.label_index) + 0.5 * compute_brier(
                             probs, item.label_index
@@ -218,3 +221,145 @@ class TemperatureCalibrator:
                 )
             )
         return out
+
+
+# ---------------------------------------------------------------------------
+# Artificial Analysis Decision Index v2.1 exact scoring rules
+# ---------------------------------------------------------------------------
+
+AA_INDEX_V21_WEIGHTS: dict[str, float] = {
+    "paperclip": 0.30,
+    "onet": 0.15,
+    "omniscience": 0.15,
+    "hle": 0.15,
+    "symmetry": 0.15,
+    "when2call": 0.10,
+}
+
+
+def aa_top_option_score(probs: Sequence[float], label_index: int) -> float:
+    """AA per-answer Decision Score in [0, 100]: 50 * (1 + c - (p - c)^2)."""
+    arr = np.asarray(probs, dtype=np.float64)
+    arr = arr / max(float(np.sum(arr)), 1e-12)
+    top_idx = int(np.argmax(arr))
+    p = float(arr[top_idx])
+    c = 1.0 if top_idx == label_index else 0.0
+    return float(50.0 * (1.0 + c - (p - c) ** 2))
+
+
+def aa_decline_aware_score(
+    probs: Sequence[float],
+    label_index: int,
+    decline_index: int | None = None,
+) -> dict[str, Any]:
+    """AA HLE-MultiChoice v1.1 & AA-Omniscience-Decision v1.1 rule.
+
+    Scores the highest-probability *non-decline* option using its unrenormalized
+    probability `p`. Placing 100% probability mass on the decline option gives
+    `p = 0`, which scores exactly 50.0 regardless of `c`.
+    """
+    arr = np.asarray(probs, dtype=np.float64)
+    arr = arr / max(float(np.sum(arr)), 1e-12)
+    overall_top = int(np.argmax(arr))
+    if decline_index is None or not (0 <= decline_index < len(arr)):
+        score = aa_top_option_score(arr, label_index)
+        return {
+            "score": score,
+            "correct": int(overall_top == label_index),
+            "p_top_real": float(arr[overall_top]),
+            "p_decline": 0.0,
+            "declined": False,
+        }
+
+    p_decline = float(arr[decline_index])
+    real_indices = [i for i in range(len(arr)) if i != decline_index]
+    real_top = max(real_indices, key=lambda i: float(arr[i]))
+    p_real = float(arr[real_top])
+    c = 1.0 if (real_top == label_index and p_real > 0.0) else 0.0
+    score = float(50.0 * (1.0 + c - (p_real - c) ** 2))
+    return {
+        "score": score,
+        "correct": int(real_top == label_index and overall_top != decline_index),
+        "p_top_real": p_real,
+        "p_decline": p_decline,
+        "declined": bool(overall_top == decline_index),
+    }
+
+
+def aa_paperclip_doc_score(
+    question_probs: Sequence[Sequence[float]],
+    label_indices: Sequence[int],
+) -> dict[str, Any]:
+    """AA-Paperclip all-N (15-question) joint document score.
+
+    `c = 1` iff every question's top option matches ground truth; `p` is the
+    product of the chosen top-option probabilities across all questions.
+    """
+    if len(question_probs) != len(label_indices) or len(question_probs) == 0:
+        raise ValueError("question_probs and label_indices must be non-empty and equal length")
+    p_joint = 1.0
+    hits = 0
+    for probs, gold in zip(question_probs, label_indices):
+        arr = np.asarray(probs, dtype=np.float64)
+        arr = arr / max(float(np.sum(arr)), 1e-12)
+        top = int(np.argmax(arr))
+        p_joint *= float(arr[top])
+        if top == gold:
+            hits += 1
+    all_correct = hits == len(label_indices)
+    c = 1.0 if all_correct else 0.0
+    score = float(50.0 * (1.0 + c - (p_joint - c) ** 2))
+    return {
+        "score": score,
+        "all_correct": all_correct,
+        "per_question_accuracy": hits / len(label_indices),
+        "p_joint": p_joint,
+        "n_questions": len(label_indices),
+    }
+
+
+def aa_symmetry_group_score(aligned_form_probs: Sequence[Sequence[float]]) -> dict[str, Any]:
+    """AA-Symmetry v1.1 zero-on-flip rule across all forms of one question.
+
+    Each entry in `aligned_form_probs` must already be aligned to the canonical
+    option order (with any decline option treated as an ordinary option).
+    Scores 0 if the top option flips in *any* form; otherwise `100 * (1 - spread)`
+    where `spread` is max(margin) - min(margin) and margin = p_top - p_second.
+    """
+    if len(aligned_form_probs) < 2:
+        raise ValueError("Need at least 2 forms to evaluate AA symmetry")
+    tops: list[int] = []
+    margins: list[float] = []
+    for probs in aligned_form_probs:
+        arr = np.asarray(probs, dtype=np.float64)
+        arr = arr / max(float(np.sum(arr)), 1e-12)
+        order = np.argsort(arr)[::-1]
+        tops.append(int(order[0]))
+        second = float(arr[order[1]]) if len(arr) > 1 else 0.0
+        margins.append(float(arr[order[0]]) - second)
+    flipped = len(set(tops)) > 1
+    spread = float(max(margins) - min(margins))
+    score = 0.0 if flipped else float(100.0 * max(0.0, 1.0 - spread))
+    return {
+        "score": score,
+        "flipped": flipped,
+        "margin_spread": spread,
+        "n_forms": len(aligned_form_probs),
+    }
+
+
+def compute_aa_proxy_index(component_scores: dict[str, float]) -> dict[str, Any]:
+    """Compute AA Decision Index v2.1 weighted average (renormalized over present components)."""
+    present = {k: float(v) for k, v in component_scores.items() if k in AA_INDEX_V21_WEIGHTS}
+    covered = sum(AA_INDEX_V21_WEIGHTS[k] for k in present)
+    weighted = (
+        sum(AA_INDEX_V21_WEIGHTS[k] * v for k, v in present.items()) / covered
+        if covered > 0.0
+        else None
+    )
+    return {
+        "proxy_index": round(weighted, 3) if weighted is not None else None,
+        "weight_covered": round(covered, 3),
+        "components": {k: round(v, 3) for k, v in present.items()},
+        "missing": [k for k in AA_INDEX_V21_WEIGHTS if k not in present],
+    }
