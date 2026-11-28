@@ -1,12 +1,22 @@
 ---
 base_model: thinkingmachines/Inkling-2-Mini
+base_model_relation: adapter
 library_name: peft
 license: apache-2.0
+language:
+  - en
 pipeline_tag: text-generation
+datasets:
+  - nvidia/When2Call
+  - nvidia/Aegis-AI-Content-Safety-Dataset-2.0
 tags:
+  - inkling-2-mini
+  - inkling2_loop
+  - moe
   - lora
   - peft
   - tinker
+  - distillation
   - decision-model
   - calibration
   - classification
@@ -106,15 +116,15 @@ Given a state, a question, and candidate options (up to 62 single-token ASCII la
 
 ### Held-out public AA Decision Index v2.1 proxies (40% of index weight, 2-pass symmetry averaging)
 
-Measured across all 3 public-derived AA components on our frozen untouched held-out `report` splits (`EvalSafe-O*NET-AA`, `When2Call`) and the full public MCQ split (`HLE-MultiChoice v1.1`) — **5,556 items, 0 failures, 0 overlaps across 121,088 training examples** in `data` v1–v7b:
+Measured across all 3 public-derived AA components on our frozen untouched held-out `report` splits (`EvalSafe-O*NET-AA`, `When2Call`) and the full public MCQ split (`HLE-MultiChoice v1.1`), **5,556 items, 0 failures, 0 overlaps across 121,088 training examples** in `data` v1–v7b:
 
 | Component (AA Weight) | `v5_tail` (1-pass) | **`squid-1` (`v7b_step_40`, 2-pass)** | Delta | Breakdown |
 | :--- | :---: | :---: | :---: | :--- |
 | **EvalSafe-O\*NET-AA** (`15%`, `n=3,272`) | 86.01 *(58 failed)* | **87.57** *(0 failed)* | **+1.56** | `noul` 93.79, `choice` 81.66 (+5.84), `score` 78.63 (+1.49) |
 | **When2Call** (`10%`, `n=1,775`) | 79.86 | **88.12** *(0 failed)* | **+8.26** | `cannot_answer` 85.10 (+22.70), `request_for_info` 95.49 (+4.13), `tool_call` 86.09 |
-| **HLE-MultiChoice v1.1** (`15%`, `n=509`) | — | **47.75** *(0 failed)* | — | `60.9%` decline rate, `mean_top_p = 0.275` |
+| **HLE-MultiChoice v1.1** (`15%`, `n=509`) | - | **47.75** *(0 failed)* | - | `60.9%` decline rate, `mean_top_p = 0.275` |
 | **2-Component Weighted Proxy (`25%`)** | 83.55 | **87.79** | **+4.24** | O\*NET + When2Call |
-| **3-Component Weighted Proxy (`40%`)** | — | **72.77** | — | O\*NET + When2Call + HLE-MultiChoice v1.1 |
+| **3-Component Weighted Proxy (`40%`)** | - | **72.77** | - | O\*NET + When2Call + HLE-MultiChoice v1.1 |
 
 ### Zero-CoT external public benchmarks (0 train-eval overlaps)
 
@@ -130,7 +140,7 @@ Single-forward-pass (`effort=0.0`, zero chain-of-thought tokens) decision accura
 
 ### Private AA v2.1 dev analogs & legacy leak-free suite
 
-- **AA-Symmetry analog (90 × 4 forms, zero-on-flip rule):** `72.31` (`8.9%` flip; **`0%` safety flip** on Aegis 2.0, `3.3%` flip on When2Call) — up from `63.63` (`17.8%` flip) on `v5_tail` 1-pass.
+- **AA-Symmetry analog (90 × 4 forms, zero-on-flip rule):** `72.31` (`8.9%` flip; **`0%` safety flip** on Aegis 2.0, `3.3%` flip on When2Call), up from `63.63` (`17.8%` flip) on `v5_tail` 1-pass.
 - **Omniscience analog (`AA-Omniscience-Public-v1.1`, 300 items, decline-aware):** `76.76` with **99.0% answer precision** (`98/99` answered items correct, `67%` decline rate).
 - **Unseen prompt-injection resistance (100% held-out templates):** Paperclip clean-vs-injected drop cut **>4×** (`-10.5 → -2.4`, `71.74` injected score).
 - **Internal leak-free suite (Tinker 1-pass):** Calibrated composite **88.05**, JevBench 231 **87.88%** (Hard 74.78%, Brier 0.1714), Transfer-v9 **79.25%**, Symmetry (160 pairs) **92.63**.

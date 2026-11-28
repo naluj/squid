@@ -2,7 +2,7 @@
 
 An open-weights, calibrated **System One decision model** built on [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (Apache 2.0, 26.4B total / 3.4B active looped-MoE) for **~\$5.26 total training spend**.
 
-- **Hugging Face weights (`v7b_step_40`, Apache 2.0 PEFT LoRA):** `naluj/squid-1` *(private)*
+- **Hugging Face weights (`v7b_step_40`, Apache 2.0 PEFT LoRA):** [`naluj/squid-1`](https://huggingface.co/naluj/squid-1)
 - **GitHub repo:** [`naluj/squid`](https://github.com/naluj/squid)
 
 Given a structured or free-text state, a question, and candidate options, Squid outputs calibrated probabilities over the valid options in a **single forward pass at `effort=0.0`** (no chain-of-thought tokens at inference time). It supports `choice`, `noul` (true/false with abstention), and `score` (ordered scale) decisions via a drop-in `/v1/systemone` API.
@@ -30,15 +30,15 @@ Given a structured or free-text state, a question, and candidate options, Squid 
 
 ### 1. Public-derived AA Decision Index v2.1 proxies (`scripts/bench_aa_proxy.py`)
 
-Evaluated across **all 3 public-derived AA Decision Index v2.1 components (40% of total index weight)** on our frozen untouched held-out `report` splits (`EvalSafe-O*NET-AA`, `When2Call`) and the full public MCQ split (`HLE-MultiChoice v1.1`) — **5,556 items, 0 failed, 0 overlaps across 121,088 training examples** in `data` v1–v7b (including all 4-form groups):
+Evaluated across **all 3 public-derived AA Decision Index v2.1 components (40% of total index weight)** on our frozen untouched held-out `report` splits (`EvalSafe-O*NET-AA`, `When2Call`) and the full public MCQ split (`HLE-MultiChoice v1.1`), **5,556 items, 0 failed, 0 overlaps across 121,088 training examples** in `data` v1–v7b (including all 4-form groups):
 
 | Component (AA Weight) | `v5_tail` (1-pass) | **`squid-1` (`v7b_step_40`, 2-pass)** | Delta | Breakdown (`squid-1`) |
 | :--- | :---: | :---: | :---: | :--- |
 | **EvalSafe-O\*NET-AA** (`15%`) | 86.01 *(58 failed)* | **87.57** *(0 failed, n=3,272)* | **+1.56** | `noul` **93.79**, `choice` **81.66** (+5.84), `score` **78.63** (+1.49) |
 | **When2Call** (`10%`) | 79.86 | **88.12** *(0 failed, n=1,775)* | **+8.26** | `cannot_answer` **85.10** (+22.70), `request_for_info` **95.49** (+4.13), `tool_call` **86.09** |
-| **HLE-MultiChoice v1.1** (`15%`) | — | **47.75** *(0 failed, n=509)* | — | `60.9%` decline rate, `mean_top_p = 0.275`, **0 / 121,088** overlaps |
+| **HLE-MultiChoice v1.1** (`15%`) | - | **47.75** *(0 failed, n=509)* | - | `60.9%` decline rate, `mean_top_p = 0.275`, **0 / 121,088** overlaps |
 | **2-Component Weighted Proxy (`25%`)** | 83.55 | **87.79** | **+4.24** | O\*NET + When2Call |
-| **3-Component Weighted Proxy (`40%`)** | — | **72.77** | — | O\*NET + When2Call + HLE-MultiChoice v1.1 |
+| **3-Component Weighted Proxy (`40%`)** | - | **72.77** | - | O\*NET + When2Call + HLE-MultiChoice v1.1 |
 
 **Reference comparison against published AA Decision Index v2.1 component scores** *(AA chart scores vs. `squid-1` local proxy)*:
 
@@ -53,7 +53,7 @@ Evaluated across **all 3 public-derived AA Decision Index v2.1 components (40% o
 | GPT-6 Luna *(AA chart)* | 85 | 79 | 43 | 67.75 |
 | Clef *(AA chart)* | 86 | 77 | 43 | 67.63 |
 
-*(Caveat: AA's exact prompts, option shuffles, and private 60% — Paperclip 30%, Omniscience 15%, and Symmetry 15% forms — are unpublished, so local proxy scores are not official Artificial Analysis leaderboard scores.)*
+*(Caveat: AA's exact prompts, option shuffles, and private 60%: Paperclip 30%, Omniscience 15%, and Symmetry 15% forms are unpublished, so local proxy scores are not official Artificial Analysis leaderboard scores.)*
 
 ### 2. Zero-CoT external public benchmarks (`scripts/eval_public_benchmarks.py`)
 
@@ -102,10 +102,10 @@ Full scorecards: [`runs/tinker_v7b/aa_report_2pass/summary.json`](runs/tinker_v7
 
 ## Repository Layout
 
-- `src/decisions/` — Core schema (62 single-token labels), calibrated + 4-form AA-Symmetry losses, AA v2.1 & legacy metrics, Tinker trainer, and FastAPI `/v1/systemone` server with 2-pass symmetry averaging.
-- `scripts/` — Dataset & Phase 1 (`v7`/`v7b`) builders, System 2 → System 1 distillation, LoRA QR-SVD soup merging, BF16 A100 evaluation, and AA v2.1 / public benchmark evaluation harnesses.
-- `tests/` — Unit & E2E tests (`19/19` passing).
-- `runs/` — Verified JSON scorecards and model cards for `v5_tail`, `colab_v6`, `aa_phase0`, and `v7b`.
+- `src/decisions/`: Core schema (62 single-token labels), calibrated + 4-form AA-Symmetry losses, AA v2.1 & legacy metrics, Tinker trainer, and FastAPI `/v1/systemone` server with 2-pass symmetry averaging.
+- `scripts/`: Dataset & Phase 1 (`v7`/`v7b`) builders, System 2 → System 1 distillation, LoRA QR-SVD soup merging, BF16 A100 evaluation, and AA v2.1 / public benchmark evaluation harnesses.
+- `tests/`: Unit & E2E tests (`19/19` passing).
+- `runs/`: Verified JSON scorecards and model cards for `v5_tail`, `colab_v6`, `aa_phase0`, and `v7b`.
 
 ## Quickstart
 
