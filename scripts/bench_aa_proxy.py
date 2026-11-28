@@ -291,7 +291,10 @@ def summarize(items: list[dict], results: dict[str, dict]) -> dict:
 def contamination_check(items: list[dict], train_paths: list[Path]) -> dict:
     """Normalized-state overlap between AA proxy items and our training data (same rule as filter_contaminated)."""
     def norm(s: Any) -> str:
-        return " ".join((s if isinstance(s, str) else json.dumps(s)).lower().split())
+        txt = s if isinstance(s, str) else json.dumps(s)
+        if "User:" in txt and W2C_SYSTEM in txt:
+            txt = txt.split("User:", 1)[1]
+        return " ".join(txt.lower().split())
 
     eval_states = {norm(it["state"]) for it in items if len(norm(it["state"])) >= 25}
     eval_pref = {s[:120] for s in eval_states if len(s) >= 80}
@@ -302,7 +305,13 @@ def contamination_check(items: list[dict], train_paths: list[Path]) -> dict:
             continue
         for line in p.open(encoding="utf-8"):
             rec = json.loads(line)
-            for ex in (rec.get("a"), rec.get("b")) if "a" in rec else (rec,):
+            if "forms" in rec:
+                exs = rec["forms"]
+            elif "a" in rec:
+                exs = [rec.get("a"), rec.get("b")]
+            else:
+                exs = [rec]
+            for ex in exs:
                 if not ex:
                     continue
                 total += 1

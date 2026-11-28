@@ -1,63 +1,98 @@
 # Squid (`squid-1`)
 
-An open-weights, calibrated **System One decision model** built on [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (Apache 2.0, 26.4B total / 3.4B active MoE).
+An open-weights, calibrated **System One decision model** built on [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (Apache 2.0, 26.4B total / 3.4B active looped-MoE) for **~\$5.26 total training spend**.
+
+- **Hugging Face weights (`v7b_step_40`, Apache 2.0 PEFT LoRA):** `naluj/squid-1` *(private)*
+- **GitHub repo:** [`naluj/squid`](https://github.com/naluj/squid)
 
 Given a structured or free-text state, a question, and candidate options, Squid outputs calibrated probabilities over the valid options in a **single forward pass at `effort=0.0`** (no chain-of-thought tokens at inference time). It supports `choice`, `noul` (true/false with abstention), and `score` (ordered scale) decisions via a drop-in `/v1/systemone` API.
 
 ## Method
 
-1. **Calibrated decision loss (`src/decisions/loss.py`, `src/decisions/train_tinker.py`):**
-   - Candidate-normalized cross-entropy + proper **Brier score** + **Symmetry Jensen–Shannon divergence** across option-permuted / label-swapped / negated yes-no twins + full-vocabulary probability mass anchor on valid option tokens.
-   - Post-hoc per-decision-type temperature calibration fitted strictly on a held-out 600-item calibration split.
+1. **Calibrated decision & 4-form AA-Symmetry loss (`src/decisions/loss.py`, `src/decisions/train_tinker.py`):**
+   - Candidate-normalized cross-entropy + proper **Brier score** + full-vocabulary probability mass anchor on valid option tokens.
+   - **Multi-form AA-Symmetry group loss (`symmetry_group_loss`)**: generalized Jensen–Shannon divergence plus a differentiable **confidence margin-spread penalty** across 4-form invariance groups (canonical, options embedded in-state, options reworded/shuffled, and logically negated yes/no).
+   - Post-hoc per-decision-type temperature calibration fitted strictly on a held-out calibration split (supporting both `nll_brier` and AA's exact top-option `aa_score` objective).
 2. **System 2 → System 1 active distillation (`scripts/distill_teacher.py`):**
-   - Zero-cost active hard-example mining using the v4 checkpoint over 9,958 pool examples to select the 2,250 highest-error items (65.6% initially wrong).
-   - Multi-sample (`K=4`) soft-target distillation from `thinkingmachines/Inkling-2-Small` (`effort=0.5`, ~$5.26 total teacher spend), plus oracle-verified evidence-ablated and buried-needle twins.
-3. **Phase 0 serving & evaluation upgrades (`src/decisions/server.py`, `src/decisions/metrics.py`):**
-   - Single-token support up to 62 options (`A–Z`, `a–z`, `0–9`) with safe uniform fallback above 62.
-   - Balanced head+tail truncation for long contexts (up to 64K) instead of tail-only slicing.
-   - Optional 2-pass parallel option-order symmetry averaging at inference time.
-   - Exact Artificial Analysis Decision Index v2.1 scoring rules (top-option Decision Score, decline-aware HLE/Omniscience scoring, all-15 Paperclip product rule, 4-form zero-on-flip AA-Symmetry).
+   - Zero-cost active hard-example mining over 9,958 pool examples to select the 2,250 highest-error items (65.6% initially wrong), followed by `K=4` soft-target distillation from `thinkingmachines/Inkling-2-Small` (`effort=0.5`, ~\$5.26 total teacher spend).
+3. **Self-knowledge refusal, tool routing, safety, & disjoint prompt-injection hardening (`scripts/build_data_v7b.py`):**
+   - **Self-knowledge explicit-decline mining (\$0):** scores our own checkpoint across option permutations on hard non-eval MCQs; items answered right and flip-free keep the decline option as a calibrated distractor, while wrong/unstable items train dominant probability mass on rotated decline phrasings (aligning with AA's neutral-decline rule and zero-on-flip symmetry).
+   - **Balanced tool-calling routing** from `nvidia/When2Call` train (`CC BY 4.0`) + **4-form safety invariance** from `nvidia/Aegis-AI-Content-Safety-Dataset-2.0` train (`0` overlaps with any eval split).
+   - **Prompt-injection invariance pairs:** 400 clean-vs-injected pairs using **18 strictly disjoint training-only attack templates** (keeping eval injection templates 100% held out).
+4. **Serving & AA v2.1 evaluation upgrades (`src/decisions/server.py`, `src/decisions/metrics.py`):**
+   - Verified 62 single-token ASCII option labels (`A–Z`, `a–z`, `0–9`) with uniform fallback above 62 (`0` HTTP 500s on `>26`-option O\*NET tasks).
+   - Middle-out long-context truncation (preserving both leading guide/state and trailing question/options up to 32K–64K).
+   - Optional **2-pass parallel option-order symmetry averaging** (`--symmetry-passes 2`), eliminating positional bias at virtually identical wall-clock latency.
 
-## Benchmarks (`v5_tail_step_50` incumbent)
+---
 
-### Public-derived AA Decision Index v2.1 proxies (`scripts/bench_aa_proxy.py`)
+## Benchmarks
 
-Measured on full public-derived test sets (10,034 items, **0 overlaps** across 92,193 training examples in `data` v1–v5):
+### 1. Public-derived AA Decision Index v2.1 proxies (`scripts/bench_aa_proxy.py`)
 
-| Component | n | Score | Notes |
-| :--- | :---: | :---: | :--- |
-| **EvalSafe-O\*NET-AA** | 6,611 | **86.0** | `noul` 92.9, `score` 77.1, `choice` 75.8 (~86.8 ex-58 legacy >26-option 500s, now fixed) |
-| **When2Call** | 3,423 | **79.9** | Zero When2Call training data (`tool_call` 89.9, `request_for_info` 91.4, `cannot_answer` 62.4) |
+Evaluated on our frozen **untouched held-out `report` split** (5,047 items; **0 failed**, **0 overlaps** across **121,088** training examples in `data` v1–v7b, including all 4-form groups):
 
-*(Caveat: AA's exact prompts, When2Call shuffles, and private 60% — Paperclip, Omniscience, Symmetry forms — are unpublished, so local proxy scores are not official AA leaderboard scores.)*
+| Component | `v5_tail` (full, 1-pass) | **`v7b_step_40` (held-out `report`, 2-pass)** | Delta | Breakdown (`v7b_step_40`) |
+| :--- | :---: | :---: | :---: | :--- |
+| **EvalSafe-O\*NET-AA** | 86.01 *(58 failed)* | **87.57** *(0 failed, n=3,272)* | **+1.56** | `noul` **93.79**, `choice` **81.66** (+5.84), `score` **78.63** (+1.49) |
+| **When2Call** | 79.86 | **88.12** *(0 failed, n=1,775)* | **+8.26** | `cannot_answer` **85.10** (+22.70), `request_for_info` **95.49** (+4.13), `tool_call` **86.09** |
+| **Public 25% Weighted Proxy** | 83.55 | **87.79** | **+4.24** | **0 / 121,088** train-eval overlaps |
 
-### Internal leak-free suite & A100 80 GB BF16 verification
+*(Caveat: AA's exact prompts, When2Call shuffles, and private 60% — Paperclip, Omniscience, Symmetry forms — are unpublished, so local proxy scores are not official AA leaderboard scores. `cais/hle` is gated and not included above.)*
+
+### 2. Private AA v2.1 dev analogs & unseen prompt-injection ablations (`scripts/eval_aa_suite.py`)
+
+Measured with exact AA v2.1 scoring rules (zero-on-flip 4-form Symmetry, decline-aware Omniscience, all-15 joint Paperclip product):
+
+| Model / Inference | `onet_over26` (58) | `AA-Symmetry` (90×4) | `Omniscience` analog (300) | `Paperclip` clean / **unseen-injected** |
+| :--- | :---: | :---: | :---: | :---: |
+| Zero-shot `Inkling-2-Mini` (1p) | 73.89 (`65.5%`) | 65.55 (`27.8%` flip) | 75.74 | 70.8 / 64.7 (`-6.0`) |
+| `v5_tail_step_50` (1p) | 80.39 (`74.1%`) | 63.63 (`17.8%` flip) | 82.54 (`43.7%` decl) | 77.5 / 67.0 (`-10.5`) |
+| `v5_tail_step_50` (2p sym) | 84.25 (`82.8%`) | 69.47 (`14.4%` flip) | 84.37 (`33.3%` decl) | 76.3 / 69.9 (`-6.4`) |
+| **`v7b_step_40` (2p sym)** | **84.52 (`87.9%`)** | **72.31 (`8.9%` flip; `0%` safety flip)** | **76.76 (`99.0%` answer precision)** | **74.2 / 71.7 (`-2.4`!)** |
+| `v7b_step_80` (2p sym) | 83.86 (`87.9%`) | **74.50 (`7.8%` flip)** | 75.81 (`70.0%` decl) | 73.1 / 68.7 (`-4.5`) |
+
+- On `omniscience_analog` (`AA-Omniscience-Public-v1.1`), `v7b_step_40` answered 99/300 items and got **98/99 correct (99.0% precision)** while abstaining cleanly on unknowns.
+- On **100% held-out** prompt-injection templates, `v7b_step_40` cut the clean-vs-injected drop by **>4×** (`-10.5 → -2.4`).
+
+### 3. Internal leak-free suite & A100 80 GB BF16 verification
 
 | Checkpoint / Runtime | Cal. Composite | JevBench 231 Acc | JevBench Hard 111 | Transfer-v9 Acc (ECE) | Symmetry (160 pairs) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Zero-shot `Inkling-2-Mini` (Tinker) | 85.64 | 87.88% | 77.48% | 75.25% | 86.90 (20.0% flip) |
 | **`v5_tail_step_50` (Tinker)** | **88.52** | **88.31%** | 75.68% | **79.75% (0.016)** | **93.31 (5.0% flip)** |
-| **`v5_tail_step_50` (A100 80 GB BF16)** | **87.97** | **88.31%** | **76.58%** | 78.50% (0.038) | **92.53 (6.9% flip)** |
-| `v6_merged` 3-parent QR-SVD soup (A100 80 GB BF16) | 87.78 | 87.88% | 75.68% | 79.25% (0.024) | 91.67 (6.9% flip) |
+| **`v7b_step_40` (Tinker)** | **88.05** | 87.88% | 74.78% | 79.25% | 92.63 (6.9% flip) |
+| `v5_tail_step_50` (A100 80 GB BF16) | 87.97 | 88.31% | **76.58%** | 78.50% (0.038) | 92.53 (6.9% flip) |
+| `v6_merged` QR-SVD soup (A100 80 GB BF16, *retired*) | 87.78 | 87.88% | 75.68% | 79.25% (0.024) | 91.67 (6.9% flip) |
 
-Full scorecards: [`runs/tinker_v5_tail/scorecard.json`](runs/tinker_v5_tail/scorecard.json), [`runs/tinker_v5_tail/aa_proxy/summary.json`](runs/tinker_v5_tail/aa_proxy/summary.json), [`runs/colab_v6/results/`](runs/colab_v6/results/), and [`runs/tinker_v5_tail/MODEL_CARD.md`](runs/tinker_v5_tail/MODEL_CARD.md).
+*(We directly evaluated the 3-parent QR-SVD LoRA soup `v6_merged` on an A100 80 GB in BF16 against `v5_tail_step_50` and retired it after confirming `-0.183` composite regression despite its `+0.09` logit-ensemble simulation.)*
+
+Full scorecards: [`runs/tinker_v7b/aa_report_2pass/summary.json`](runs/tinker_v7b/aa_report_2pass/summary.json), [`runs/tinker_v7b/scorecard.json`](runs/tinker_v7b/scorecard.json), [`runs/aa_phase0/`](runs/aa_phase0/), [`runs/tinker_v5_tail/scorecard.json`](runs/tinker_v5_tail/scorecard.json), and [`runs/colab_v6/results/`](runs/colab_v6/results/).
+
+---
 
 ## Repository Layout
 
-- `src/decisions/` — Core schema, calibrated loss, AA v2.1 & legacy metrics, Tinker trainer, and FastAPI `/v1/systemone` server.
-- `scripts/` — Dataset assembly, System 2 → System 1 distillation, LoRA QR-SVD soup merging, Colab BF16 verification, and AA v2.1 proxy/analog evaluation harnesses.
-- `tests/` — Unit & E2E tests (`18/18` passing).
-- `AA_INDEX_PLAN.md` — Roadmap for moving `squid-1` past 70+ on the AA Decision Index v2.1.
+- `src/decisions/` — Core schema (62 single-token labels), calibrated + 4-form AA-Symmetry losses, AA v2.1 & legacy metrics, Tinker trainer, and FastAPI `/v1/systemone` server with 2-pass symmetry averaging.
+- `scripts/` — Dataset & Phase 1 (`v7`/`v7b`) builders, System 2 → System 1 distillation, LoRA QR-SVD soup merging, BF16 A100 evaluation, and AA v2.1 proxy/analog evaluation harnesses.
+- `tests/` — Unit & E2E tests (`19/19` passing).
+- `runs/` — Verified JSON scorecards and model cards for `v5_tail`, `colab_v6`, `aa_phase0`, and `v7b`.
 
 ## Quickstart
 
 ```bash
-# Run unit and pipeline tests
+# Run unit and pipeline tests (19/19)
 uv run pytest -v
 
-# Serve v5_tail_step_50 locally (backed by Tinker)
-uv run python scripts/serve.py --backend tinker --checkpoint-json runs/tinker_v5_tail/best_checkpoint.json
+# Serve v7b_step_40 locally with 2-pass symmetry averaging (backed by Tinker)
+uv run python scripts/serve.py --backend tinker \
+  --checkpoint-json runs/tinker_v7b/checkpoint_step_40.json \
+  --symmetry-passes 2
 
-# Run public-derived AA proxy benchmark
-uv run python scripts/bench_aa_proxy.py --endpoint http://127.0.0.1:8000 --out runs/aa_proxy_out
+# Run held-out public-derived AA proxy benchmark (report split)
+uv run python scripts/bench_aa_proxy.py \
+  --endpoint http://127.0.0.1:8000 \
+  --components when2call,onet \
+  --split report \
+  --out runs/aa_report_out
 ```

@@ -90,3 +90,45 @@ def symmetry_js_loss(
     kl_a = (p_a * (torch.log(p_a) - torch.log(m))).sum()
     kl_b = (p_b * (torch.log(p_b) - torch.log(m))).sum()
     return 0.5 * (kl_a + kl_b)
+
+
+def symmetry_group_loss(
+    cand_logits_list: list[torch.Tensor],
+    perms_to_canon: list[list[int]],
+    margin_spread_weight: float = 0.5,
+) -> torch.Tensor:
+    """Multi-form AA-Symmetry loss: generalized JS divergence + margin-spread penalty across M forms.
+
+    perms_to_canon[m][new_i] == canon_i aligns form m's option index new_i back to canonical index canon_i.
+    Directly targets AA-Symmetry v1.1 (zero-on-flip across all forms + 1 - margin spread).
+    """
+    if len(cand_logits_list) < 2:
+        return cand_logits_list[0].new_zeros(())
+    device = cand_logits_list[0].device
+    aligned_ps: list[torch.Tensor] = []
+    margins: list[torch.Tensor] = []
+    for cand_logits, perm in zip(cand_logits_list, perms_to_canon):
+        p_raw = F.softmax(cand_logits.float(), dim=-1).clamp_min(1e-7)
+        inv_order = [0] * len(perm)
+        for new_i, canon_i in enumerate(perm):
+            inv_order[canon_i] = new_i
+        inv_idx = torch.tensor(inv_order, dtype=torch.long, device=device)
+        p_al = p_raw.index_select(0, inv_idx)
+        aligned_ps.append(p_al)
+        if p_al.numel() >= 2:
+            top2 = torch.topk(p_al, k=2).values
+            margins.append(top2[0] - top2[1])
+        else:
+            margins.append(p_al[0])
+
+    stacked = torch.stack(aligned_ps, dim=0)  # (M, K)
+    mean_p = stacked.mean(dim=0).clamp_min(1e-7)
+    h_mean = -(mean_p * torch.log(mean_p)).sum()
+    h_each = -(stacked * torch.log(stacked)).sum(dim=-1).mean()
+    js = (h_mean - h_each).clamp_min(0.0)
+
+    if margin_spread_weight > 0.0 and len(margins) >= 2:
+        m_stack = torch.stack(margins, dim=0)
+        spread = m_stack.max() - m_stack.min()
+        return js + margin_spread_weight * (spread ** 2)
+    return js

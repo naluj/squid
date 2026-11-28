@@ -24,7 +24,7 @@ import torch.nn.functional as F
 from dotenv import load_dotenv
 
 from decisions.datasets import read_jsonl
-from decisions.loss import symmetry_js_loss
+from decisions.loss import symmetry_group_loss, symmetry_js_loss
 from decisions.metrics import (
     DecisionPrediction,
     TemperatureCalibrator,
@@ -33,6 +33,7 @@ from decisions.metrics import (
     softmax_np,
 )
 from decisions.schema import (
+    EXTENDED_OPTION_LABELS,
     OPTION_LETTERS,
     SYSTEM_DECISION_INSTRUCTION,
     DecisionExample,
@@ -125,7 +126,17 @@ def compute_batch_custom_decision_loss(
         return total, cand_lps
 
     for item in batch_plan:
-        if item["kind"] == "pair":
+        if item["kind"] == "group":
+            form_losses = []
+            cand_list = []
+            for idx_f, y_f in zip(item["idxs"], item["ys"]):
+                lf, cand_f = single_loss(logprobs_list[idx_f], y_f)
+                form_losses.append(lf)
+                cand_list.append(cand_f)
+            sym = symmetry_group_loss(cand_list, item["perms"])
+            sym_vals.append(float(sym.detach().item()))
+            rec_losses.append(torch.stack(form_losses).mean() + sym_weight * sym)
+        elif item["kind"] == "pair":
             la, cand_a = single_loss(logprobs_list[item["idx_a"]], item["y_a"])
             lb, cand_b = single_loss(logprobs_list[item["idx_b"]], item["y_b"])
             sym = symmetry_js_loss(cand_a, cand_b, item["perm"])
@@ -213,12 +224,13 @@ async def run_full_eval(
     tag: str,
     eval_batch_size: int = 32,
     max_seq_len: int = 8192,
+    cal_objective: str = "nll_brier",
 ) -> dict[str, Any]:
     print(f"\n=== Tinker Full Eval: {tag} ===", flush=True)
     cal_preds, cal_ms = await eval_examples_via_forward(
         tc, renderer, option_token_map, cal_items, eval_batch_size, max_seq_len, f"{tag}/cal"
     )
-    calibrator = TemperatureCalibrator().fit(cal_preds, objective="nll_brier")
+    calibrator = TemperatureCalibrator().fit(cal_preds, objective=cal_objective)
 
     jb_preds, jb_ms = await eval_examples_via_forward(
         tc, renderer, option_token_map, jevbench, eval_batch_size, max_seq_len, f"{tag}/jevbench"
@@ -314,7 +326,7 @@ async def run_main(args: argparse.Namespace) -> None:
 
     tokenizer = get_tokenizer(args.model_name)
     renderer = get_renderer(model_info.get_recommended_renderer_name(args.model_name), tokenizer)
-    option_token_map = {ch: int(tokenizer.encode(ch, add_special_tokens=False)[0]) for ch in OPTION_LETTERS}
+    option_token_map = {ch: int(tokenizer.encode(ch, add_special_tokens=False)[0]) for ch in EXTENDED_OPTION_LABELS}
 
     jevbench = read_jsonl(args.data_dir / "eval_jevbench_231.jsonl")
     transfer = read_jsonl(args.data_dir / "eval_transfer_v9.jsonl")
@@ -398,11 +410,21 @@ async def run_main(args: argparse.Namespace) -> None:
                 cursor = 0
             rec = train_records[order[cursor]]
             cursor += 1
-            ex_a = DecisionExample.from_dict(rec["a"])
-            d_a, y_a = make_candidate_2d_datum(renderer, option_token_map, ex_a, args.max_seq_len)
-            idx_a = len(datums)
-            datums.append(d_a)
-            if rec["kind"] == "pair":
+            if rec["kind"] == "group":
+                idxs: list[int] = []
+                ys: list[list[float]] = []
+                for ex_dict in rec["forms"]:
+                    ex_f = DecisionExample.from_dict(ex_dict)
+                    d_f, y_f = make_candidate_2d_datum(renderer, option_token_map, ex_f, args.max_seq_len)
+                    idxs.append(len(datums))
+                    datums.append(d_f)
+                    ys.append(y_f)
+                batch_plan.append({"kind": "group", "idxs": idxs, "ys": ys, "perms": rec["perms"]})
+            elif rec["kind"] == "pair":
+                ex_a = DecisionExample.from_dict(rec["a"])
+                d_a, y_a = make_candidate_2d_datum(renderer, option_token_map, ex_a, args.max_seq_len)
+                idx_a = len(datums)
+                datums.append(d_a)
                 ex_b = DecisionExample.from_dict(rec["b"])
                 d_b, y_b = make_candidate_2d_datum(renderer, option_token_map, ex_b, args.max_seq_len)
                 idx_b = len(datums)
@@ -411,6 +433,10 @@ async def run_main(args: argparse.Namespace) -> None:
                     {"kind": "pair", "idx_a": idx_a, "y_a": y_a, "idx_b": idx_b, "y_b": y_b, "perm": rec["perm"]}
                 )
             else:
+                ex_a = DecisionExample.from_dict(rec["a"])
+                d_a, y_a = make_candidate_2d_datum(renderer, option_token_map, ex_a, args.max_seq_len)
+                idx_a = len(datums)
+                datums.append(d_a)
                 batch_plan.append({"kind": "single", "idx_a": idx_a, "y_a": y_a})
 
         if step <= args.warmup_steps:
@@ -447,6 +473,7 @@ async def run_main(args: argparse.Namespace) -> None:
             ev = await run_full_eval(
                 tc, renderer, option_token_map, jevbench, transfer, cal_items, sym_pairs,
                 tag=f"step_{step}", eval_batch_size=args.eval_batch_size, max_seq_len=args.max_seq_len,
+                cal_objective=args.cal_objective,
             )
             history.append(ev)
             (args.out_dir / "scorecard.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
@@ -457,8 +484,11 @@ async def run_main(args: argparse.Namespace) -> None:
                     pfh.write(f"[{args.run_name}] {summary_line}\n")
 
             comp = ev["calibrated"]["composite"]
-            if comp > best_composite:
-                best_composite = comp
+            should_save = (comp > best_composite) or args.save_every_eval
+            if should_save:
+                is_new_best = comp > best_composite
+                if is_new_best:
+                    best_composite = comp
                 ckpt_name = f"inkling2_decision_{args.run_name}_step_{step}"
                 sampler_res = await tc.save_weights_for_sampler(name=ckpt_name)
                 sampler_path = getattr(sampler_res, "path", str(sampler_res))
@@ -478,7 +508,7 @@ async def run_main(args: argparse.Namespace) -> None:
                     except Exception as exc:
                         print(f"  [warn] save_state failed: {exc}", flush=True)
 
-                best_checkpoint_info = {
+                ckpt_info = {
                     "step": step,
                     "composite": comp,
                     "tinker_checkpoint": sampler_path,
@@ -492,11 +522,17 @@ async def run_main(args: argparse.Namespace) -> None:
                     "transfer_v9_acc": ev["calibrated"]["transfer_v9"]["accuracy"],
                     "symmetry_score": ev["calibrated"]["symmetry"]["symmetry_score"],
                 }
-                (args.out_dir / "best_checkpoint.json").write_text(
-                    json.dumps(best_checkpoint_info, indent=2), encoding="utf-8"
+                (args.out_dir / f"checkpoint_step_{step}.json").write_text(
+                    json.dumps(ckpt_info, indent=2), encoding="utf-8"
                 )
+                if is_new_best or not best_checkpoint_info:
+                    best_checkpoint_info = ckpt_info
+                    (args.out_dir / "best_checkpoint.json").write_text(
+                        json.dumps(best_checkpoint_info, indent=2), encoding="utf-8"
+                    )
+                label = "NEW BEST" if is_new_best else "EVAL CKPT"
                 print(
-                    f"  >>> SAVED NEW BEST (comp={comp:.3f}):\n"
+                    f"  >>> SAVED {label} (comp={comp:.3f}):\n"
                     f"      sampler : {sampler_path}\n"
                     f"      external: {external_path}\n"
                     f"      state   : {state_path}",
@@ -505,7 +541,7 @@ async def run_main(args: argparse.Namespace) -> None:
                 if args.progress_file:
                     with args.progress_file.open("a", encoding="utf-8") as pfh:
                         pfh.write(
-                            f"    >>> NEW BEST ({args.run_name}, comp={comp:.3f}): "
+                            f"    >>> {label} ({args.run_name}, comp={comp:.3f}): "
                             f"sampler={sampler_path} | external={external_path} | state={state_path}\n"
                         )
             elif args.save_state_every_eval and not args.no_save_state:
@@ -547,6 +583,8 @@ def main() -> None:
     ap.add_argument("--resume-optimizer", action="store_true", help="Also restore Adam optimizer state on resume")
     ap.add_argument("--start-step", type=int, default=0, help="Completed step count when resuming mid-schedule")
     ap.add_argument("--save-state-every-eval", action="store_true", help="Save resumable Tinker state at every eval")
+    ap.add_argument("--save-every-eval", action="store_true", help="Save sampler+external+state checkpoints at every eval step")
+    ap.add_argument("--cal-objective", choices=("nll_brier", "aa_score", "brier", "nll"), default="nll_brier")
     ap.add_argument("--no-save-state", action="store_true", help="Skip saving resumable weights/ state checkpoints")
     ap.add_argument("--progress-file", type=Path, default=None)
     ap.add_argument("--seed", type=int, default=2026)

@@ -147,3 +147,32 @@ def test_aa_v21_exact_scoring_rules() -> None:
     before = np.mean([aa_top_option_score(p.probs, p.label_index) for p in preds])
     after = np.mean([aa_top_option_score(p.probs, p.label_index) for p in cal.apply(preds)])
     assert after >= before
+
+
+def test_four_form_symmetry_group_loss_and_batch_plan() -> None:
+    import torch
+    from decisions.loss import symmetry_group_loss
+    from decisions.train_tinker import compute_batch_custom_decision_loss
+
+    torch.manual_seed(0)
+    # Identical aligned distributions -> zero loss
+    base = torch.tensor([2.0, 0.5, -1.0], requires_grad=True)
+    perms = [[0, 1, 2], [2, 0, 1], [1, 2, 0], [2, 1, 0]]
+    forms = [base.index_select(0, torch.tensor(p)) for p in perms]
+    zero_loss = symmetry_group_loss(forms, perms)
+    assert float(zero_loss.item()) < 1e-5
+
+    # Divergent forms -> positive finite loss with valid gradients
+    noisy = [torch.randn(3, requires_grad=True) for _ in range(4)]
+    loss_val = symmetry_group_loss(noisy, perms)
+    assert float(loss_val.item()) > 0.0
+    loss_val.backward()
+    assert all(t.grad is not None and torch.isfinite(t.grad).all() for t in noisy)
+
+    # Full batch_plan with kind="group"
+    lps = [torch.log_softmax(torch.randn(5, 3), dim=-1).requires_grad_(True) for _ in range(4)]
+    plan = [{"kind": "group", "idxs": [0, 1, 2, 3], "ys": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], "perms": perms}]
+    total, m = compute_batch_custom_decision_loss(lps, plan, brier_weight=1.0, sym_weight=0.5)
+    total.backward()
+    assert m["sym_js"] > 0.0
+    assert all(t.grad is not None and torch.isfinite(t.grad).all() for t in lps)
