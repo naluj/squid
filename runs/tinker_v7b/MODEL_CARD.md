@@ -105,6 +105,8 @@ model-index:
 
 # Squid (`squid-1`)
 
+![squid-1 benchmark scorecard](assets/benchmark_scorecard.png)
+
 An open-weights, calibrated **System One decision model** built as a rank-16 LoRA adapter for [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (Apache 2.0, 26.4B total / 3.4B active looped-MoE) for **~\$5.26 total training spend**.
 
 - **Code, evals, and full training pipeline:** [github.com/naluj/squid](https://github.com/naluj/squid)
@@ -139,6 +141,8 @@ Single-forward-pass (`effort=0.0`, zero chain-of-thought tokens) decision accura
 *(On `decision-v7/test`, escalating the lowest-confidence 20% tail catches 52.6% of all errors, lifting kept accuracy to 89.71% and oracle-escalated accuracy to 91.77%.)*
 
 ### Private AA v2.1 dev analogs & legacy leak-free suite
+
+![squid-1 post-training impact and calibration](assets/post_training_impact.png)
 
 - **AA-Symmetry analog (90 × 4 forms, zero-on-flip rule):** `72.31` (`8.9%` flip; **`0%` safety flip** on Aegis 2.0, `3.3%` flip on When2Call), up from `63.63` (`17.8%` flip) on `v5_tail` 1-pass.
 - **Omniscience analog (`AA-Omniscience-Public-v1.1`, 300 items, decline-aware):** `76.76` with **99.0% answer precision** (`98/99` answered items correct, `67%` decline rate).

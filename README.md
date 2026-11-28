@@ -1,5 +1,7 @@
 # Squid (`squid-1`)
 
+![squid-1 benchmark scorecard](assets/benchmark_scorecard.png)
+
 An open-weights, calibrated **System One decision model** built on [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (Apache 2.0, 26.4B total / 3.4B active looped-MoE) for **~\$5.26 total training spend**.
 
 - **Hugging Face weights (`v7b_step_40`, Apache 2.0 PEFT LoRA):** [`naluj/squid-1`](https://huggingface.co/naluj/squid-1)
@@ -70,6 +72,8 @@ Single-forward-pass (`effort=0.0`, zero chain-of-thought tokens) decision accura
 - On `decision-v7/test` (`0.0254` ECE, `85.17` AA score), escalating the lowest-confidence 20% tail to a System Two model catches **52.6%** of all errors, lifting accuracy on the kept 80% to **89.71%** (`91.77%` with oracle escalation).
 
 ### 3. Private AA v2.1 dev analogs & unseen prompt-injection ablations (`scripts/eval_aa_suite.py`)
+
+![squid-1 post-training impact and calibration](assets/post_training_impact.png)
 
 Measured with exact AA v2.1 scoring rules (zero-on-flip 4-form Symmetry, decline-aware Omniscience, all-15 joint Paperclip product):
 
