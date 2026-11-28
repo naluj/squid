@@ -30,17 +30,46 @@ Given a structured or free-text state, a question, and candidate options, Squid 
 
 ### 1. Public-derived AA Decision Index v2.1 proxies (`scripts/bench_aa_proxy.py`)
 
-Evaluated on our frozen **untouched held-out `report` split** (5,047 items; **0 failed**, **0 overlaps** across **121,088** training examples in `data` v1–v7b, including all 4-form groups):
+Evaluated across **all 3 public-derived AA Decision Index v2.1 components (40% of total index weight)** on our frozen untouched held-out `report` splits (`EvalSafe-O*NET-AA`, `When2Call`) and the full public MCQ split (`HLE-MultiChoice v1.1`) — **5,556 items, 0 failed, 0 overlaps across 121,088 training examples** in `data` v1–v7b (including all 4-form groups):
 
-| Component | `v5_tail` (full, 1-pass) | **`v7b_step_40` (held-out `report`, 2-pass)** | Delta | Breakdown (`v7b_step_40`) |
+| Component (AA Weight) | `v5_tail` (1-pass) | **`squid-1` (`v7b_step_40`, 2-pass)** | Delta | Breakdown (`squid-1`) |
 | :--- | :---: | :---: | :---: | :--- |
-| **EvalSafe-O\*NET-AA** | 86.01 *(58 failed)* | **87.57** *(0 failed, n=3,272)* | **+1.56** | `noul` **93.79**, `choice` **81.66** (+5.84), `score` **78.63** (+1.49) |
-| **When2Call** | 79.86 | **88.12** *(0 failed, n=1,775)* | **+8.26** | `cannot_answer` **85.10** (+22.70), `request_for_info` **95.49** (+4.13), `tool_call` **86.09** |
-| **Public 25% Weighted Proxy** | 83.55 | **87.79** | **+4.24** | **0 / 121,088** train-eval overlaps |
+| **EvalSafe-O\*NET-AA** (`15%`) | 86.01 *(58 failed)* | **87.57** *(0 failed, n=3,272)* | **+1.56** | `noul` **93.79**, `choice` **81.66** (+5.84), `score` **78.63** (+1.49) |
+| **When2Call** (`10%`) | 79.86 | **88.12** *(0 failed, n=1,775)* | **+8.26** | `cannot_answer` **85.10** (+22.70), `request_for_info` **95.49** (+4.13), `tool_call` **86.09** |
+| **HLE-MultiChoice v1.1** (`15%`) | — | **47.75** *(0 failed, n=509)* | — | `60.9%` decline rate, `mean_top_p = 0.275`, **0 / 121,088** overlaps |
+| **2-Component Weighted Proxy (`25%`)** | 83.55 | **87.79** | **+4.24** | O\*NET + When2Call |
+| **3-Component Weighted Proxy (`40%`)** | — | **72.77** | — | O\*NET + When2Call + HLE-MultiChoice v1.1 |
 
-*(Caveat: AA's exact prompts, When2Call shuffles, and private 60% — Paperclip, Omniscience, Symmetry forms — are unpublished, so local proxy scores are not official AA leaderboard scores. `cais/hle` is gated and not included above.)*
+**Reference comparison against published AA Decision Index v2.1 component scores** *(AA chart scores vs. `squid-1` local proxy)*:
 
-### 2. Private AA v2.1 dev analogs & unseen prompt-injection ablations (`scripts/eval_aa_suite.py`)
+| Model | EvalSafe-O\*NET (`15%`) | When2Call (`10%`) | HLE-MultiChoice v1.1 (`15%`) | 3-Component Weighted Avg (`40%`) |
+| :--- | :---: | :---: | :---: | :---: |
+| Bison 31B *(AA chart)* | 93 | 98 | 51 | 78.50 |
+| d1.3-ultra *(AA chart)* | 90 | 97 | 48 | 76.00 |
+| Elephant 9B *(AA chart)* | 87 | 95 | 46 | 73.63 |
+| **`squid-1` (3.4B active, local proxy)** | **87.57** | **88.12** | **47.75** | **72.77** |
+| Jev 1.14 *(AA chart)* | 91 | 84 | 44 | 71.63 |
+| Gemini Dec 1 *(AA chart)* | 87 | 80 | 49 | 71.00 |
+| GPT-6 Luna *(AA chart)* | 85 | 79 | 43 | 67.75 |
+| Clef *(AA chart)* | 86 | 77 | 43 | 67.63 |
+
+*(Caveat: AA's exact prompts, option shuffles, and private 60% — Paperclip 30%, Omniscience 15%, and Symmetry 15% forms — are unpublished, so local proxy scores are not official Artificial Analysis leaderboard scores.)*
+
+### 2. Zero-CoT external public benchmarks (`scripts/eval_public_benchmarks.py`)
+
+Single-forward-pass (`effort=0.0`, zero chain-of-thought tokens) decision accuracy, probability calibration, and selective-escalation performance of **`squid-1` (`v7b_step_40`)** on untouched public benchmarks (**0 failed, 0 train-eval overlaps**):
+
+| Benchmark | `n` | Accuracy | Calibration (Brier / ECE) | Error-Detect AUROC | Top-80% Confident Acc | Train Overlaps |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **GPQA-Diamond** *(PhD science, 4-opt, 2-pass)* | 198 | **50.00%** | 0.6079 / 0.0720 | 0.7353 | **55.06%** | **0** |
+| **MMLU-Pro 1k** *(10-opt, 2-pass)* | 1,000 | **62.20%** | 0.5136 / 0.0881 | **0.8017** | **70.13%** | **0** |
+| **Kev `decision-v7/test`** *(11-task NLU, 1-pass)* | 1,324 | **82.63%** | **0.2457 / 0.0254** | **0.8340** | **89.71%** | **0** |
+
+- These report final-checkpoint zero-CoT accuracy and probability calibration (combining `Inkling-2-Mini`'s base knowledge with `squid-1`'s decision calibration).
+- For reference, published non-thinking zero-shot baselines score ~40.2% (`GPT-4o-mini`) and ~32.8% (`Llama-3.1-8B`) on GPQA-Diamond, and ~62.7% (`GPT-4o-mini`) on MMLU-Pro.
+- On `decision-v7/test` (`0.0254` ECE, `85.17` AA score), escalating the lowest-confidence 20% tail to a System Two model catches **52.6%** of all errors, lifting accuracy on the kept 80% to **89.71%** (`91.77%` with oracle escalation).
+
+### 3. Private AA v2.1 dev analogs & unseen prompt-injection ablations (`scripts/eval_aa_suite.py`)
 
 Measured with exact AA v2.1 scoring rules (zero-on-flip 4-form Symmetry, decline-aware Omniscience, all-15 joint Paperclip product):
 
@@ -55,7 +84,7 @@ Measured with exact AA v2.1 scoring rules (zero-on-flip 4-form Symmetry, decline
 - On `omniscience_analog` (`AA-Omniscience-Public-v1.1`), `v7b_step_40` answered 99/300 items and got **98/99 correct (99.0% precision)** while abstaining cleanly on unknowns.
 - On **100% held-out** prompt-injection templates, `v7b_step_40` cut the clean-vs-injected drop by **>4×** (`-10.5 → -2.4`).
 
-### 3. Internal leak-free suite & A100 80 GB BF16 verification
+### 4. Internal leak-free suite & A100 80 GB BF16 verification
 
 | Checkpoint / Runtime | Cal. Composite | JevBench 231 Acc | JevBench Hard 111 | Transfer-v9 Acc (ECE) | Symmetry (160 pairs) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -67,14 +96,14 @@ Measured with exact AA v2.1 scoring rules (zero-on-flip 4-form Symmetry, decline
 
 *(We directly evaluated the 3-parent QR-SVD LoRA soup `v6_merged` on an A100 80 GB in BF16 against `v5_tail_step_50` and retired it after confirming `-0.183` composite regression despite its `+0.09` logit-ensemble simulation.)*
 
-Full scorecards: [`runs/tinker_v7b/aa_report_2pass/summary.json`](runs/tinker_v7b/aa_report_2pass/summary.json), [`runs/tinker_v7b/scorecard.json`](runs/tinker_v7b/scorecard.json), [`runs/aa_phase0/`](runs/aa_phase0/), [`runs/tinker_v5_tail/scorecard.json`](runs/tinker_v5_tail/scorecard.json), and [`runs/colab_v6/results/`](runs/colab_v6/results/).
+Full scorecards: [`runs/tinker_v7b/aa_report_2pass/summary.json`](runs/tinker_v7b/aa_report_2pass/summary.json), [`runs/tinker_v7b/public_benchmarks/`](runs/tinker_v7b/public_benchmarks/), [`runs/tinker_v7b/scorecard.json`](runs/tinker_v7b/scorecard.json), [`runs/aa_phase0/`](runs/aa_phase0/), [`runs/tinker_v5_tail/scorecard.json`](runs/tinker_v5_tail/scorecard.json), and [`runs/colab_v6/results/`](runs/colab_v6/results/).
 
 ---
 
 ## Repository Layout
 
 - `src/decisions/` — Core schema (62 single-token labels), calibrated + 4-form AA-Symmetry losses, AA v2.1 & legacy metrics, Tinker trainer, and FastAPI `/v1/systemone` server with 2-pass symmetry averaging.
-- `scripts/` — Dataset & Phase 1 (`v7`/`v7b`) builders, System 2 → System 1 distillation, LoRA QR-SVD soup merging, BF16 A100 evaluation, and AA v2.1 proxy/analog evaluation harnesses.
+- `scripts/` — Dataset & Phase 1 (`v7`/`v7b`) builders, System 2 → System 1 distillation, LoRA QR-SVD soup merging, BF16 A100 evaluation, and AA v2.1 / public benchmark evaluation harnesses.
 - `tests/` — Unit & E2E tests (`19/19` passing).
 - `runs/` — Verified JSON scorecards and model cards for `v5_tail`, `colab_v6`, `aa_phase0`, and `v7b`.
 
@@ -89,10 +118,16 @@ uv run python scripts/serve.py --backend tinker \
   --checkpoint-json runs/tinker_v7b/checkpoint_step_40.json \
   --symmetry-passes 2
 
-# Run held-out public-derived AA proxy benchmark (report split)
+# Run held-out public-derived AA proxy benchmarks (O*NET + When2Call report split, HLE)
 uv run python scripts/bench_aa_proxy.py \
   --endpoint http://127.0.0.1:8000 \
   --components when2call,onet \
   --split report \
   --out runs/aa_report_out
+
+# Run zero-CoT public reasoning benchmarks (GPQA-Diamond, MMLU-Pro 1k)
+uv run python scripts/eval_public_benchmarks.py \
+  --endpoint http://127.0.0.1:8000 \
+  --benchmarks gpqa_diamond,mmlu_pro_1k \
+  --out runs/public_eval.json
 ```

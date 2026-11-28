@@ -38,6 +38,50 @@ model-index:
             value: 85.97
       - task:
           type: multiple-choice
+          name: Unknown-abstention decision making (AA proxy)
+        dataset:
+          name: HLE-MultiChoice v1.1 (cais/hle, n=509)
+          type: hle-multichoice-v1.1
+        metrics:
+          - type: aa_decision_score
+            value: 47.75
+      - task:
+          type: multiple-choice
+          name: Zero-CoT graduate science reasoning
+        dataset:
+          name: GPQA-Diamond (n=198)
+          type: gpqa-diamond
+        metrics:
+          - type: accuracy
+            value: 50.00
+          - type: ece
+            value: 0.072
+      - task:
+          type: multiple-choice
+          name: Zero-CoT 10-option reasoning
+        dataset:
+          name: MMLU-Pro 1k (n=1,000)
+          type: mmlu-pro-1k
+        metrics:
+          - type: accuracy
+            value: 62.20
+          - type: auroc_error_detection
+            value: 0.8017
+      - task:
+          type: multiple-choice
+          name: Calibrated NLU decisions (11 tasks)
+        dataset:
+          name: Kev decision-v7/test (n=1,324)
+          type: kev-decision-v7-test
+        metrics:
+          - type: accuracy
+            value: 82.63
+          - type: ece
+            value: 0.0254
+          - type: auroc_error_detection
+            value: 0.834
+      - task:
+          type: multiple-choice
           name: System One decisions
         dataset:
           name: JevBench (231 public tasks)
@@ -60,15 +104,29 @@ Given a state, a question, and candidate options (up to 62 single-token ASCII la
 
 ## Benchmarks (`v7b_step_40`)
 
-### Held-out public AA Decision Index v2.1 proxies (`report` split, 2-pass symmetry averaging)
+### Held-out public AA Decision Index v2.1 proxies (40% of index weight, 2-pass symmetry averaging)
 
-Measured on our frozen **untouched held-out `report` split** (5,047 items, **0 failures**, **0 overlaps** across **121,088** training examples in `data` v1–v7b):
+Measured across all 3 public-derived AA components on our frozen untouched held-out `report` splits (`EvalSafe-O*NET-AA`, `When2Call`) and the full public MCQ split (`HLE-MultiChoice v1.1`) — **5,556 items, 0 failures, 0 overlaps across 121,088 training examples** in `data` v1–v7b:
 
-| Component | `v5_tail` (1-pass) | **`squid-1` (`v7b_step_40`, 2-pass)** | Delta | Breakdown |
+| Component (AA Weight) | `v5_tail` (1-pass) | **`squid-1` (`v7b_step_40`, 2-pass)** | Delta | Breakdown |
 | :--- | :---: | :---: | :---: | :--- |
-| **EvalSafe-O\*NET-AA** (`n=3,272`) | 86.01 *(58 failed)* | **87.57** *(0 failed)* | **+1.56** | `noul` 93.79, `choice` 81.66 (+5.84), `score` 78.63 (+1.49) |
-| **When2Call** (`n=1,775`) | 79.86 | **88.12** *(0 failed)* | **+8.26** | `cannot_answer` 85.10 (+22.70), `request_for_info` 95.49 (+4.13), `tool_call` 86.09 |
-| **Public 25% Weighted Proxy** | 83.55 | **87.79** | **+4.24** | **0 / 121,088** train-eval overlaps |
+| **EvalSafe-O\*NET-AA** (`15%`, `n=3,272`) | 86.01 *(58 failed)* | **87.57** *(0 failed)* | **+1.56** | `noul` 93.79, `choice` 81.66 (+5.84), `score` 78.63 (+1.49) |
+| **When2Call** (`10%`, `n=1,775`) | 79.86 | **88.12** *(0 failed)* | **+8.26** | `cannot_answer` 85.10 (+22.70), `request_for_info` 95.49 (+4.13), `tool_call` 86.09 |
+| **HLE-MultiChoice v1.1** (`15%`, `n=509`) | — | **47.75** *(0 failed)* | — | `60.9%` decline rate, `mean_top_p = 0.275` |
+| **2-Component Weighted Proxy (`25%`)** | 83.55 | **87.79** | **+4.24** | O\*NET + When2Call |
+| **3-Component Weighted Proxy (`40%`)** | — | **72.77** | — | O\*NET + When2Call + HLE-MultiChoice v1.1 |
+
+### Zero-CoT external public benchmarks (0 train-eval overlaps)
+
+Single-forward-pass (`effort=0.0`, zero chain-of-thought tokens) decision accuracy, calibration, and selective-escalation performance:
+
+| Benchmark | `n` | Accuracy | Calibration (Brier / ECE) | Error-Detect AUROC | Top-80% Confident Acc |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **GPQA-Diamond** *(4-opt, 2-pass)* | 198 | **50.00%** | 0.6079 / 0.0720 | 0.7353 | **55.06%** |
+| **MMLU-Pro 1k** *(10-opt, 2-pass)* | 1,000 | **62.20%** | 0.5136 / 0.0881 | **0.8017** | **70.13%** |
+| **Kev `decision-v7/test`** *(11-task NLU, 1-pass)* | 1,324 | **82.63%** | **0.2457 / 0.0254** | **0.8340** | **89.71%** |
+
+*(On `decision-v7/test`, escalating the lowest-confidence 20% tail catches 52.6% of all errors, lifting kept accuracy to 89.71% and oracle-escalated accuracy to 91.77%.)*
 
 ### Private AA v2.1 dev analogs & legacy leak-free suite
 

@@ -54,6 +54,15 @@ runs/tinker_v7b/aa_report_2pass/*
 !runs/tinker_v7b/aa_eval/
 runs/tinker_v7b/aa_eval/*
 !runs/tinker_v7b/aa_eval/suite_*.json
+!runs/tinker_v7b/public_benchmarks/
+runs/tinker_v7b/public_benchmarks/*
+!runs/tinker_v7b/public_benchmarks/external_suite_2pass.json
+!runs/tinker_v7b/public_benchmarks/hle_2pass/
+runs/tinker_v7b/public_benchmarks/hle_2pass/*
+!runs/tinker_v7b/public_benchmarks/hle_2pass/summary.json
+!runs/tinker_v7b/public_benchmarks/kev_v7_test/
+runs/tinker_v7b/public_benchmarks/kev_v7_test/*
+!runs/tinker_v7b/public_benchmarks/kev_v7_test/summary.json
 checkpoints/
 *.safetensors
 *.tar
