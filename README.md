@@ -114,15 +114,17 @@ Full scorecards: [`runs/tinker_v7b/aa_report_2pass/summary.json`](runs/tinker_v7
 ## Quickstart
 
 ```bash
-# Run unit and pipeline tests (19/19)
-uv run pytest -v
+uv run --extra dev pytest -v
+```
 
-# Serve v7b_step_40 locally with 2-pass symmetry averaging (backed by Tinker)
-uv run python scripts/serve.py --backend tinker \
-  --checkpoint-json runs/tinker_v7b/checkpoint_step_40.json \
-  --symmetry-passes 2
+Load the public `squid-1` adapter with PEFT and Transformers. [Model loading instructions](https://huggingface.co/naluj/squid-1#usage-peft--transformers)
 
-# Run held-out public-derived AA proxy benchmarks (O*NET + When2Call report split, HLE)
+## Running Benchmarks
+
+The evaluation scripts require a running System One server with a `/v1/systemone` route. Set `--endpoint` to the server's base URL.
+
+```bash
+# Run the O*NET and When2Call report splits
 uv run python scripts/bench_aa_proxy.py \
   --endpoint http://127.0.0.1:8000 \
   --components when2call,onet \
@@ -135,3 +137,7 @@ uv run python scripts/eval_public_benchmarks.py \
   --benchmarks gpqa_diamond,mmlu_pro_1k \
   --out runs/public_eval.json
 ```
+
+## License
+
+Copyright 2026 Squid contributors. [Apache License, Version 2.0](LICENSE)
